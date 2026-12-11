@@ -3,12 +3,34 @@
 
 adapter: deepseek_harness
 adapter_config:
-  dsh_state_dir: ~/.deepseek-harness   # DSH 会话存储目录，按实际改
-store_path: ./store
+  dsh_home: ~/.dsh              # DSH 会话存储根目录
+  state_dir: ./store            # cursor 持久化目录（避免 ~/.dsh 运行时锁定）
+
+store_path: ./store             # index.json + memory.md 输出目录
 
 model:
-  provider: local
-  name: small-local-model   # ollama 模型名，如 qwen2.5:3b
+  # provider 支持：
+  #   openai_compatible - 任何兼容 OpenAI Chat Completions 的端点
+  #   deepseek          - DeepSeek API (同 openai_compatible)
+  #   local             - 本地 ollama/vLLM (同 openai_compatible)
+  #   mock              - 不调模型，返回空（测试用）
+  provider: deepseek
+  base_url: https://api.deepseek.com/v1
+  name: deepseek-chat
+  # API key 从环境变量读，不在配置文件里硬编码
+  api_key_env: LLM_API_KEY
+  temperature: 0.0
+  max_tokens: 4096
+  timeout: 60
+
+# 本地 ollama 示例（取消注释切换）：
+# model:
+#   provider: local
+#   base_url: http://localhost:11434/v1
+#   name: qwen2.5:7b
+#   api_key_env: OLLAMA_API_KEY   # ollama 不需要 key，留空即可
+#   temperature: 0.0
+#   max_tokens: 4096
 
 redaction:
   enabled: true
@@ -17,10 +39,7 @@ redaction:
 extraction:
   schema: schemas/memory.schema.json
   max_items_per_run: 50
-
-scorer:
-  # type → 默认 importance 见 core/scorer.py DEFAULT_IMPORTANCE
-  correction_boost: 0.1
+  batch_size: 30          # 每批消息数，超过则分批调模型
 
 deduper:
   dedup_similarity_threshold: 0.75

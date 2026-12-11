@@ -1,12 +1,17 @@
-"""Extractor 骨架：调用本地模型，要求输出符合 memory.schema.json 的 JSON。
+"""Extractor：调模型从对话中抽取 memory，校验 schema 后打分。
 
-M2 实现：拼 prompt → 调本地模型（如 ollama / 小模型）→ 校验 JSON schema。
-MVP 先留接口 + 一个 mock 实现，等确认本地模型选型后接真实推理。
+流程：
+  messages → redactor(输入层脱敏) → build_prompt → llm.complete → parse JSON
+  → schema 校验 → Memory 构建 → scorer 打分
+
+输出必须符合 schemas/memory.schema.json 的 type 枚举。
+不支持 response_format JSON mode 的模型靠 prompt 约束 + 容错解析兜底。
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from typing import Protocol
 
@@ -14,76 +19,139 @@ from adapters.protocol import Message
 from core.scorer import score
 from core.writer import Memory
 
+log = logging.getLogger(__name__)
+
+# type 枚举，与 schema 对齐
+VALID_TYPES = {
+    "user_preference",
+    "project_convention",
+    "important_decision",
+    "long_term_goal",
+    "todo",
+    "fact",
+}
+
 
 class LLMClient(Protocol):
-    """本地模型客户端接口。"""
+    """LLM 客户端接口：输入 prompt，返回文本。"""
 
     def complete(self, prompt: str) -> str: ...
 
 
 def _build_prompt(messages: list[Message]) -> str:
-    """拼抽取 prompt：给消息 + schema 约束，要求输出 JSON 数组。"""
+    """拼抽取 prompt。给消息 + type 枚举 + 输出约束。"""
     convo = "\n".join(f"[{m.role}] {m.content}" for m in messages)
-    return f"""从以下对话中抽取值得长期记忆的信息。只输出 JSON 数组，每个元素：
-{{"type": "user_preference|project_convention|important_decision|long_term_goal|todo|fact", "content": "...", "confidence": 0.0-1.0, "tags": []}}
+    return f"""从以下对话中抽取值得长期记忆的信息。
+
+只抽取这些类型：
+- user_preference: 用户明确表达的偏好（如"我喜欢用 tabs"、"别用 var"）
+- project_convention: 项目约定（如"代码风格用 black"、"提交前跑测试"）
+- important_decision: 重要决策（如"选 PostgreSQL 不选 MySQL"）
+- long_term_goal: 长期目标（如"今年要把这个项目开源"）
+- todo: 待办事项（如"明天要部署到生产"）
+- fact: 客观事实（如"服务器 IP 是 10.0.0.1"、"项目用 Python 3.11"）
 
 规则：
-- content 不含密钥/密码（已脱敏）。
-- 闲聊不抽。
-- 同一信息只抽一条。
+- 闲聊、问候、客套不抽。
+- 同一信息只抽一条，合并到最具体的 type。
+- content 用简洁陈述句，不含密钥密码（已脱敏）。
+- confidence: 0.0-1.0，用户显式说的高，推断的低。
+
+输出格式：JSON 数组，每个元素：
+{{"type": "类型", "content": "陈述句", "confidence": 0.0, "tags": ["可选标签"]}}
+
+只输出 JSON 数组，不要 markdown fence，不要解释。
 
 对话：
 {convo}
+"""
 
-输出 JSON 数组："""
+
+class ExtractionError(Exception):
+    """抽取过程中的可恢复错误。"""
 
 
 class Extractor:
-    """调模型抽取 memory，校验 schema 后打分。"""
+    """调模型抽取 memory，校验 schema 后打分。
 
-    def __init__(self, llm: LLMClient, max_items_per_run: int = 50):
+    分批策略：messages 按 batch_size 分批，每批独立抽取，
+    批次间不去重（deduper 在 pipeline 层统一跑）。
+    """
+
+    def __init__(
+        self,
+        llm: LLMClient,
+        max_items_per_run: int = 50,
+        batch_size: int = 30,
+    ):
         self.llm = llm
         self.max_items = max_items_per_run
+        self.batch_size = batch_size
 
     def extract(self, messages: list[Message]) -> list[Memory]:
-        """从一批消息抽取 memory，返回打分后的 Memory 列表。"""
+        """从一批消息抽取 memory，返回打分后的 Memory 列表。
+
+        按 batch_size 分批调模型，合并结果，截断到 max_items_per_run。
+        """
         if not messages:
             return []
-        prompt = _build_prompt(messages)
-        raw = self.llm.complete(prompt)
-        items = self._parse(raw)
-        memories: list[Memory] = []
-        for it in items[: self.max_items]:
-            type_ = it.get("type", "fact")
-            content = it.get("content", "")
-            confidence = float(it.get("confidence", 0.5))
-            tags = it.get("tags", [])
-            session_id = messages[0].session_id
-            memories.append(
-                Memory(
-                    id=str(uuid.uuid4()),
-                    type=type_,
-                    content=content,
-                    source_refs=[f"{session_id}:{m.id}" for m in messages if content and m.content],
-                    confidence=confidence,
-                    importance=score(type_, content, confidence),
-                    status="active",
-                    tags=tags,
+
+        all_items: list[dict] = []
+        for i in range(0, len(messages), self.batch_size):
+            batch = messages[i : i + self.batch_size]
+            try:
+                items = self._extract_batch(batch)
+                all_items.extend(items)
+                log.info(
+                    "extracted %d items from batch %d (msgs %d-%d)",
+                    len(items),
+                    i // self.batch_size,
+                    i,
+                    i + len(batch) - 1,
                 )
-            )
+            except Exception as e:
+                log.warning("batch %d failed: %s, skipping", i // self.batch_size, e)
+                continue
+
+        # 构建 Memory + 打分
+        memories: list[Memory] = []
+        session_id = messages[0].session_id
+        for it in all_items[: self.max_items]:
+            mem = self._build_memory(it, session_id, messages)
+            if mem is not None:
+                memories.append(mem)
         return memories
 
+    def _extract_batch(self, batch: list[Message]) -> list[dict]:
+        """抽取一个 batch，返回原始 dict 列表（未校验）。"""
+        prompt = _build_prompt(batch)
+        raw = self.llm.complete(prompt)
+        items = self._parse(raw)
+        # 校验每个 item
+        valid: list[dict] = []
+        for it in items:
+            if self._validate_item(it):
+                valid.append(it)
+            else:
+                log.debug("skip invalid item: %s", it)
+        return valid
+
     def _parse(self, raw: str) -> list[dict]:
-        """解析模型输出为 dict 列表。容错：尝试抽取 JSON 数组片段。"""
+        """解析模型输出为 dict 列表。容错：去 fence、找 [..] 片段。"""
         raw = raw.strip()
-        # 尝试直接 parse
+        # 去 markdown code fence
+        if raw.startswith("```"):
+            lines = raw.splitlines()
+            lines = [ln for ln in lines if not ln.strip().startswith("```")]
+            raw = "\n".join(lines).strip()
+        # 直接 parse
         try:
             data = json.loads(raw)
             if isinstance(data, list):
                 return data
         except json.JSONDecodeError:
             pass
-        # 尝试找 [ ... ] 片段
+        # 找 [ ... ] 片段
         start = raw.find("[")
         end = raw.rfind("]")
         if start != -1 and end != -1 and end > start:
@@ -93,11 +161,69 @@ class Extractor:
                     return data
             except json.JSONDecodeError:
                 pass
+        log.warning("failed to parse LLM output as JSON array, raw[:200]=%s", raw[:200])
         return []
+
+    def _validate_item(self, item: dict) -> bool:
+        """校验单个抽取结果的基本字段。"""
+        if not isinstance(item, dict):
+            return False
+        type_ = item.get("type")
+        if type_ not in VALID_TYPES:
+            log.debug("invalid type: %s", type_)
+            return False
+        content = item.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return False
+        confidence = item.get("confidence", 0.5)
+        try:
+            c = float(confidence)
+            if not 0.0 <= c <= 1.0:
+                item["confidence"] = 0.5  # 修正越界值
+        except (TypeError, ValueError):
+            item["confidence"] = 0.5
+        if not isinstance(item.get("tags", []), list):
+            item["tags"] = []
+        return True
+
+    def _build_memory(
+        self,
+        item: dict,
+        session_id: str,
+        messages: list[Message],
+    ) -> Memory | None:
+        """从校验过的 dict 构建 Memory，生成稳定 id。"""
+        type_ = item["type"]
+        content = item["content"]
+        confidence = float(item.get("confidence", 0.5))
+        tags = item.get("tags", [])
+
+        # source_refs：指向 session 里所有消息（粗粒度，后续 deduper 会收窄）
+        # 为避免 id 爆炸，只记 session_id + 消息 id 的前几条
+        refs = [f"{session_id}:{m.id}" for m in messages[:5] if m.content]
+
+        # 稳定 id：hash(type + content)，避免重复抽取产生新 id
+        import hashlib
+        id_source = f"{type_}:{content}"
+        stable_id = hashlib.sha256(id_source.encode("utf-8")).hexdigest()[:16]
+
+        return Memory(
+            id=stable_id,
+            type=type_,
+            content=content,
+            source_refs=refs,
+            confidence=confidence,
+            importance=score(type_, content, confidence),
+            status="active",
+            tags=tags,
+        )
 
 
 class MockLLMClient:
-    """测试用：不调模型，返回空。真实场景替换成 ollama 等。"""
+    """测试用：返回预设的 JSON，不调模型。"""
+
+    def __init__(self, response: str = "[]"):
+        self._response = response
 
     def complete(self, prompt: str) -> str:
-        return "[]"
+        return self._response

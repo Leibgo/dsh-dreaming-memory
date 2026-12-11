@@ -42,11 +42,45 @@ Chat Log Adapter
 ## MVP 里程碑
 
 - **M1** ✅：适配器读取 DeepSeek harness 聊天记录 + per-session cursor 增量。
-- **M2**：脱敏（双层）+ schema 抽取 + 写 `index.json` + 渲染 `memory.md`。
+- **M2** ✅：脱敏（双层）+ schema 抽取（接 OpenAI 兼容 API）+ 写 `index.json` + 渲染 `memory.md`。
 - **M3** ✅：打分、去重、冲突标记、过期降权（代码骨架 + 测试）。
 - **M4** ✅：检索注入 + 评测脚本（代码骨架 + 测试）。
 - **M5**：空闲调度 + git 回滚 + 文档。
 - **M6**：开源适配器协议，允许接其他 harness。
+
+## 快速开始
+
+```bash
+# 1. 装依赖
+pip install pyyaml zstandard
+
+# 2. 配置
+cp config.example.yaml config.yaml
+# 编辑 config.yaml，设 model.provider / base_url / name / api_key_env
+
+# 3. 设 API key（环境变量，不写进配置文件）
+export LLM_API_KEY=sk-your-key
+
+# 4. 跑一轮整理
+python __main__.py --config config.yaml run --once
+
+# 5. 看结果
+cat store/memory.md
+python __main__.py --config config.yaml list
+```
+
+## 支持的 LLM 后端
+
+任何兼容 OpenAI Chat Completions API 的端点：
+
+| provider | base_url 示例 | 说明 |
+|---|---|---|
+| `deepseek` | `https://api.deepseek.com/v1` | DeepSeek 官方 API |
+| `openai` | `https://api.openai.com/v1` | OpenAI 官方 |
+| `local` | `http://localhost:11434/v1` | ollama / vLLM / lmdeploy |
+| `mock` | — | 不调模型，测试用 |
+
+API key 从环境变量读（`api_key_env` 配置项指定变量名），不硬编码到配置文件。
 
 ## DSH 会话存储格式
 

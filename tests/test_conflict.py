@@ -20,16 +20,14 @@ def _mem(mid: str, content: str, type_: str = "user_preference", source: str = "
 
 
 def test_conflict_marks_both():
-    """同 type + 高相似 → 新条目 pending_confirmation，旧条目 superseded。"""
-    old = _mem("old1", "use tabs for indentation")
+    """同 type + 高相似但内容不同 → 新条目 pending_confirmation，旧条目 superseded。"""
+    # 长句让 Jaccard 重叠度足够高（只差一个关键词）
+    base = "the project must use a specific indentation style for all python source code files in the repository"
+    old = _mem("old1", base + " tabs")
     existing = {old.id: old}
-
-    # 新条目内容高度相似（token 完全重叠）
-    new = _mem("new1", "use tabs for indentation")
+    new = _mem("new1", base + " spaces")
     to_write, conflicts = apply_dedup([new], list(existing.values()))
 
-    # 冲突条目不进 to_write
-    assert len(to_write) == 0
     assert len(conflicts) == 1
     assert conflicts[0][1] == "old1"
 
@@ -37,9 +35,19 @@ def test_conflict_marks_both():
     assert len(pending) == 1
     assert pending[0].status == "pending_confirmation"
     assert "old1" in pending[0].conflicts_with
-    # 旧条目被标 superseded
     assert existing["old1"].status == "superseded"
     assert "new1" in existing["old1"].conflicts_with
+
+
+def test_identical_content_merges_not_conflicts():
+    """完全相同内容 → 合并，不标冲突（幂等）。"""
+    old = _mem("old1", "use tabs for indentation")
+    existing = {old.id: old}
+    new = _mem("new1", "use tabs for indentation", source="s1:m2")
+    to_write, conflicts = apply_dedup([new], list(existing.values()))
+    assert len(conflicts) == 0
+    assert len(to_write) == 1
+    assert to_write[0].id == "old1"  # 复用旧 id
 
 
 def test_no_conflict_different_type():

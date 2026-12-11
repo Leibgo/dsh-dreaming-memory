@@ -51,8 +51,28 @@ def dedup_one(new: Memory, existing: list[Memory]) -> DedupResult:
     if best is None:
         return DedupResult(action="insert", target_id=None, merged=None)
 
+    if best_sim >= 1.0 - 1e-9:
+        # 完全相同 → 合并（幂等），复用旧 id，合并 source_refs
+        merged_refs = list(dict.fromkeys(best.source_refs + new.source_refs))
+        merged_tags = list(dict.fromkeys(best.tags + new.tags))
+        merged = Memory(
+            id=best.id,
+            type=new.type,
+            content=new.content,
+            source_refs=merged_refs,
+            confidence=max(best.confidence, new.confidence),
+            importance=max(best.importance, new.importance),
+            status=best.status,  # 保留原状态
+            created_at=best.created_at,
+            updated_at=new.updated_at,
+            expires_at=new.expires_at or best.expires_at,
+            conflicts_with=best.conflicts_with,
+            tags=merged_tags,
+        )
+        return DedupResult(action="merge", target_id=best.id, merged=merged)
+
     if best_sim >= CONFLICT_SIMILARITY_THRESHOLD:
-        # MVP：高相似 + 同 type → 标冲突，让人判断方向
+        # 高相似但内容不同 → 标冲突，让人判断方向
         return DedupResult(action="conflict", target_id=best.id, merged=None)
 
     if best_sim >= DEDUP_SIMILARITY_THRESHOLD:

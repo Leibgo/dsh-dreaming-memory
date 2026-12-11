@@ -1,0 +1,23 @@
+# mock 测试配置：不调模型，验证 pipeline 端到端
+adapter: deepseek_harness
+adapter_config:
+  dsh_home: ~/.dsh
+  state_dir: ./store        # cursor 写到项目目录，~/.dsh 运行时可能锁定
+
+store_path: ./store
+
+model:
+  provider: mock
+
+redaction:
+  enabled: true
+  patterns: [api_key, password, token, private_key, cookie, phone_cn, id_card_cn]
+
+extraction:
+  max_items_per_run: 50
+  batch_size: 30
+
+injection:
+  top_k: 8
+  types: [user_preference, project_convention, important_decision, long_term_goal]
+  min_importance: 0.5
