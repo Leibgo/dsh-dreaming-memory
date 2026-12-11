@@ -1,0 +1,40 @@
+# dsh-dreaming-memory 配置示例
+# 复制为 config.yaml 后按实际修改。
+
+adapter: deepseek_harness
+adapter_config:
+  dsh_state_dir: ~/.deepseek-harness   # DSH 会话存储目录，按实际改
+store_path: ./store
+
+model:
+  provider: local
+  name: small-local-model   # ollama 模型名，如 qwen2.5:3b
+
+redaction:
+  enabled: true
+  patterns: [api_key, password, token, private_key, cookie, phone_cn, id_card_cn, aws_key, github_token, jwt]
+
+extraction:
+  schema: schemas/memory.schema.json
+  max_items_per_run: 50
+
+scorer:
+  # type → 默认 importance 见 core/scorer.py DEFAULT_IMPORTANCE
+  correction_boost: 0.1
+
+deduper:
+  dedup_similarity_threshold: 0.75
+  conflict_similarity_threshold: 0.85
+
+scheduler:
+  idle_minutes: 10
+  min_free_memory_gb: 4
+  battery_ok: true
+  max_runtime_minutes: 30
+  incremental_only: true
+  poll_interval_seconds: 30
+
+injection:
+  top_k: 8
+  types: [user_preference, project_convention, important_decision, long_term_goal]
+  min_importance: 0.5

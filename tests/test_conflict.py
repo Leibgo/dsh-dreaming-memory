@@ -1,0 +1,77 @@
+"""冲突标记测试：新旧冲突不静默覆盖，新条目 pending_confirmation，旧条目 superseded。"""
+
+from __future__ import annotations
+
+from core.writer import Memory
+from core.deduper import apply_dedup
+from core.conflict import mark_conflicts
+
+
+def _mem(mid: str, content: str, type_: str = "user_preference", source: str = "s1:m1") -> Memory:
+    return Memory(
+        id=mid,
+        type=type_,
+        content=content,
+        source_refs=[source],
+        confidence=0.9,
+        importance=0.8,
+        status="active",
+    )
+
+
+def test_conflict_marks_both():
+    """同 type + 高相似 → 新条目 pending_confirmation，旧条目 superseded。"""
+    old = _mem("old1", "use tabs for indentation")
+    existing = {old.id: old}
+
+    # 新条目内容高度相似（token 完全重叠）
+    new = _mem("new1", "use tabs for indentation")
+    to_write, conflicts = apply_dedup([new], list(existing.values()))
+
+    # 冲突条目不进 to_write
+    assert len(to_write) == 0
+    assert len(conflicts) == 1
+    assert conflicts[0][1] == "old1"
+
+    pending = mark_conflicts(conflicts, existing)
+    assert len(pending) == 1
+    assert pending[0].status == "pending_confirmation"
+    assert "old1" in pending[0].conflicts_with
+    # 旧条目被标 superseded
+    assert existing["old1"].status == "superseded"
+    assert "new1" in existing["old1"].conflicts_with
+
+
+def test_no_conflict_different_type():
+    """不同 type 即使内容相似也不冲突。"""
+    old = _mem("old1", "use tabs", type_="user_preference")
+    existing = {old.id: old}
+    new = _mem("new1", "use tabs", type_="project_convention")
+    to_write, conflicts = apply_dedup([new], list(existing.values()))
+    assert len(conflicts) == 0
+    assert len(to_write) == 1
+
+
+def test_merge_dedup():
+    """同 type + 中等相似（>= 0.75）→ 合并，复用旧 id。"""
+    old = _mem("old1", "prefer dark theme editor")
+    existing = {old.id: old}
+    # 高重叠但非完全相同，且来源不同
+    new = _mem("new1", "prefer dark theme editor always", source="s1:m2")
+    to_write, conflicts = apply_dedup([new], list(existing.values()))
+    assert len(conflicts) == 0
+    assert len(to_write) == 1
+    assert to_write[0].id == "old1"  # 复用旧 id
+    # source_refs 合并去重
+    assert set(to_write[0].source_refs) == {"s1:m1", "s1:m2"}
+
+
+def test_insert_when_dissimilar():
+    """低相似 → 直接插入。"""
+    old = _mem("old1", "use tabs")
+    existing = {old.id: old}
+    new = _mem("new1", "deploy to kubernetes cluster")
+    to_write, conflicts = apply_dedup([new], list(existing.values()))
+    assert len(conflicts) == 0
+    assert len(to_write) == 1
+    assert to_write[0].id == "new1"

@@ -1,0 +1,78 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Memory",
+  "description": "单条记忆的 schema。index.json 是一个 Memory 对象的数组。",
+  "type": "object",
+  "required": [
+    "id",
+    "type",
+    "content",
+    "source_refs",
+    "confidence",
+    "importance",
+    "status",
+    "created_at",
+    "updated_at",
+    "tags"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "稳定唯一 id，建议 uuid4 或 hash(content+type)。"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "user_preference",
+        "project_convention",
+        "important_decision",
+        "long_term_goal",
+        "todo",
+        "fact"
+      ]
+    },
+    "content": {
+      "type": "string",
+      "description": "结构化内容，抽取后产物。写入前经输出层脱敏校验。"
+    },
+    "source_refs": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^.+:.+$" },
+      "description": "格式 session_id:message_id，可多条（合并去重后保留全部来源）。"
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "抽取置信度，由 extractor 给出。"
+    },
+    "importance": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "重要性，由 scorer 查表 + 纠错信号加权得出。"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["active", "pending_confirmation", "expired", "superseded"]
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "updated_at": { "type": "string", "format": "date-time" },
+    "expires_at": {
+      "type": ["string", "null"],
+      "format": "date-time",
+      "description": "过期时间，todo 完成后设置；null 表示不过期。"
+    },
+    "conflicts_with": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "冲突的 memory_id 列表，新条目 pending_confirmation 时指向旧条目。"
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "自由标签，用于检索过滤。"
+    }
+  }
+}

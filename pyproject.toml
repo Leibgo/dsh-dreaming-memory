@@ -1,0 +1,9 @@
+[project]
+name = "dsh-dreaming-memory"
+version = "0.1.0"
+description = "本地离线记忆整理插件：空闲时增量回看聊天，脱敏抽取，写入可审可回滚的 memory"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
