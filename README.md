@@ -55,6 +55,7 @@ Chat Log Adapter
 pip install pyyaml zstandard
 
 # 2. 配置
+cd dsh-plugin
 cp config.example.yaml config.yaml
 # 编辑 config.yaml，设 model.provider / base_url / name / api_key_env
 
@@ -81,6 +82,31 @@ python __main__.py --config config.yaml list
 | `mock` | — | 不调模型，测试用 |
 
 API key 从环境变量读（`api_key_env` 配置项指定变量名），不硬编码到配置文件。
+
+## 作为 DSH 插件使用
+
+装完插件后，在 DSH 侧边栏打开「记忆整理」面板。
+
+### 环境要求
+
+插件运行时调用系统 `python3` 跑 pipeline，需要本机预先装好：
+
+- **Python ≥ 3.11**（`python3 --version` 确认）
+- **pyyaml** 和 **zstandard**：`pip3 install pyyaml zstandard`
+
+插件不会自动建虚拟环境或装依赖——这两样要用户自己装。没装会报 `ModuleNotFoundError`。
+
+### 配置文件
+
+- 默认用插件目录下的 `config.example.yaml`（开箱即用，但 api_key 是占位）。
+- 点「打开配置文件」在 Finder 里打开它，编辑后保存即生效。
+- 点「自定义文件路径」可指定别的 yaml 文件作为配置源，确认后自动读取回填到 LLM 配置字段。
+- 点「保存配置」会把 UI 上的配置同步写到当前配置文件。
+
+### 密钥安全
+
+- API key 在 UI 上填写后，保存在 DSH patch 配置 + 配置文件里（本机，权限 0600）。
+- 不要把 `config.yaml` 提交到 git 仓库（`.gitignore` 已忽略）。
 
 ## DSH 会话存储格式
 

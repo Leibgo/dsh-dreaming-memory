@@ -37,6 +37,11 @@ class Config:
             data = yaml.safe_load(f)
         return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "Config":
+        """从 dict 构建（DSH 插件调用路径，不走 yaml 文件）。"""
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
 
 def build_adapter(config: Config) -> DeepSeekHarnessAdapter:
     """构建 DSH 适配器。"""
@@ -50,21 +55,30 @@ def build_adapter(config: Config) -> DeepSeekHarnessAdapter:
 
 
 def build_extractor(config: Config) -> Extractor:
-    """构建 extractor。根据 model.provider 选择 LLM 客户端。"""
+    """构建 extractor。根据 model.provider 选择 LLM 客户端。
+
+    api_key 优先级：model.api_key（插件直传）> 环境变量（api_key_env）。
+    """
     model_cfg = config.model
     provider = model_cfg.get("provider", "mock")
 
     if provider == "mock":
         llm = MockLLMClient()
     elif provider in ("openai_compatible", "openai", "deepseek", "local"):
+        # api_key 优先用配置里直传的，其次走环境变量
+        api_key = model_cfg.get("api_key", "")
+        if not api_key:
+            api_key = os.environ.get(model_cfg.get("api_key_env", "LLM_API_KEY"), "")
         llm = OpenAICompatibleClient(
             LLMConfig(
                 base_url=model_cfg.get("base_url", "https://api.deepseek.com/v1"),
-                api_key=os.environ.get(model_cfg.get("api_key_env", "LLM_API_KEY"), ""),
+                api_key=api_key,
                 model=model_cfg.get("name", "deepseek-chat"),
                 temperature=model_cfg.get("temperature", 0.0),
                 max_tokens=model_cfg.get("max_tokens", 4096),
                 timeout=model_cfg.get("timeout", 60),
+                max_retries=model_cfg.get("max_retries", 5),
+                base_backoff=model_cfg.get("base_backoff", 2.0),
             )
         )
     else:
@@ -89,3 +103,21 @@ def build_pipeline(config: Config) -> DreamingPipeline:
         writer=writer,
         redaction_patterns=config.redaction.get("patterns"),
     )
+
+
+def build_pipeline_from_dict(data: dict) -> DreamingPipeline:
+    """从 dict 配置直接构建 pipeline（DSH 插件调用路径）。
+
+    插件把 Config schema 的值传进来，不走 yaml 文件。
+    data 结构和 config.yaml 一致：
+      {
+        "adapter_config": {"dsh_home": "~/.dsh", "state_dir": "..."},
+        "store_path": "./store",
+        "model": {"provider": "deepseek", "base_url": "...", "name": "...", "api_key": "..."},
+        "extraction": {"batch_size": 5, "max_items_per_run": 200},
+        "redaction": {"patterns": [...]},
+        ...
+      }
+    """
+    config = Config.from_dict(data)
+    return build_pipeline(config)

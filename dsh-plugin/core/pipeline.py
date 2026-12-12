@@ -77,6 +77,9 @@ class DreamingPipeline:
         """执行一轮增量整理。
 
         逐 session 处理：读增量消息 → 分批抽取 → 每批写 index.json + 推进 cursor。
+
+        LLM 重试耗尽等致命错误会终止整个 run：已写入的 memory 保留，
+        失败批次及后续 session 的 cursor 不推进，下次重跑从断点继续。
         """
         result = RunResult()
 
@@ -85,16 +88,28 @@ class DreamingPipeline:
             log.info("no sessions found")
             return result
 
+        aborted = False
         for session in sessions:
             try:
                 self._process_session(session, result)
             except Exception as e:
-                result.errors.append(f"session {session.id}: {e}")
-                log.exception("session %s failed", session.id)
-                continue
+                # _process_session 已经记了 error 并 log 过，这里只标记终止
+                aborted = True
+                log.error(
+                    "pipeline aborted at session %s, remaining sessions skipped",
+                    session.id,
+                )
+                break
 
-        # 全部 session 处理完后，跑一次过期/降权
-        self._expire_decay(result)
+        # 即使中途终止，也跑一次过期/降权（处理已写入的 memory）
+        if not aborted:
+            self._expire_decay(result)
+        else:
+            # 终止时也尝试渲染一次，把已写入的 memory 落到 markdown
+            try:
+                self.writer.render_markdown()
+            except Exception:
+                pass
 
         log.info("pipeline run: %s", result)
         if result.errors:
@@ -102,7 +117,12 @@ class DreamingPipeline:
         return result
 
     def _process_session(self, session: SessionRef, result: RunResult) -> None:
-        """处理单个 session：读增量消息，分批抽取，每批写 + 推进 cursor。"""
+        """处理单个 session：读增量消息，分批抽取，每批写 + 推进 cursor。
+
+        LLM 调用失败（重试耗尽）会从 extractor 冒泡上来，这里捕获后
+        终止整个 run——已写入的 memory 保留，但当前及后续批次不推进
+        cursor，下次重跑从断点继续，不丢数据。
+        """
         cursor = self.adapter.get_cursor(session)
         messages = self.adapter.read_messages(session, cursor)
         if not messages:
@@ -121,15 +141,27 @@ class DreamingPipeline:
         clean = redact_messages(messages, self.redaction_patterns)
 
         # 逐批抽取 + 写入
-        for batch_memories, batch_msgs in self.extractor.extract_iter(clean):
-            result.batches_processed += 1
-            result.items_extracted += len(batch_memories)
+        try:
+            for batch_memories, batch_msgs in self.extractor.extract_iter(clean):
+                result.batches_processed += 1
+                result.items_extracted += len(batch_memories)
 
-            if batch_memories:
-                self._write_batch(batch_memories, result)
+                if batch_memories:
+                    self._write_batch(batch_memories, result)
 
-            # 每批处理完推进 cursor（用这批最后一条消息的 seq）
-            self._advance_cursor(session, batch_msgs)
+                # 每批处理完推进 cursor（用这批最后一条消息的 seq）
+                self._advance_cursor(session, batch_msgs)
+        except Exception as e:
+            # LLM 重试耗尽等不可恢复错误：记录错误，终止整个 run。
+            # 不推进当前批次的 cursor，下次重跑会重新处理这批消息。
+            result.errors.append(f"session {session.id} aborted: {e}")
+            log.error(
+                "session %s aborted at batch %d, cursor NOT advanced: %s",
+                session.id,
+                result.batches_processed,
+                e,
+            )
+            raise
 
         # session 处理完，渲染一次 memory.md
         self.writer.render_markdown()

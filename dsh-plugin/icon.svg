@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="12" fill="#1a1a2e"/>
+  <!-- 大脑轮廓 -->
+  <path d="M24 20 C18 20 14 24 14 30 C14 34 16 37 19 38 C17 40 16 43 16 46 C16 50 20 53 24 53 L24 20 Z"
+        fill="none" stroke="#247bbf" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M24 20 C24 18 28 16 32 16 C38 16 42 20 42 24 C44 24 46 27 46 31 C46 35 43 38 40 38 C42 40 43 44 43 47 C43 51 39 53 35 53 L24 53"
+        fill="none" stroke="#247bbf" stroke-width="2.5" stroke-linejoin="round"/>
+  <!-- 沟回 -->
+  <path d="M24 28 L36 28 M24 36 L38 36 M24 44 L34 44"
+        stroke="#247bbf" stroke-width="1.5" opacity="0.5"/>
+  <!-- 齿轮装饰 -->
+  <circle cx="48" cy="22" r="6" fill="none" stroke="#4caf50" stroke-width="2"/>
+  <circle cx="48" cy="22" r="2" fill="#4caf50"/>
+  <line x1="48" y1="14" x2="48" y2="16" stroke="#4caf50" stroke-width="2"/>
+  <line x1="48" y1="28" x2="48" y2="30" stroke="#4caf50" stroke-width="2"/>
+  <line x1="40" y1="22" x2="42" y2="22" stroke="#4caf50" stroke-width="2"/>
+  <line x1="54" y1="22" x2="56" y2="22" stroke="#4caf50" stroke-width="2"/>
+</svg>

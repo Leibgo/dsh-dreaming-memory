@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "记忆整理",
+    "description": "从 DSH 会话日志离线抽取长期记忆。在设置面板配置 LLM 参数并触发整理。",
+    "detail": "docs/DETAIL.md"
+  }
+}

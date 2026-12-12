@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Dreaming memory",
+    "description": "Offline memory extraction from DSH session logs. Configures LLM provider and triggers pipeline runs from the settings panel.",
+    "detail": "docs/DETAIL.md"
+  }
+}

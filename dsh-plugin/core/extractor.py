@@ -104,32 +104,29 @@ class Extractor:
         """生成器：按 batch_size 分批调模型，每批 yield (memories, batch_messages)。
 
         让 pipeline 可以逐批写入 index.json + 推进 cursor，中断不丢已处理结果。
+        LLM 调用失败（重试耗尽）直接 raise，由 pipeline 决定终止还是跳过，
+        不在这里静默吞掉——避免失败批次被 cursor 跳过导致永久丢数据。
         """
         if not messages:
             return
         session_id = messages[0].session_id
         for i in range(0, len(messages), self.batch_size):
             batch = messages[i : i + self.batch_size]
-            try:
-                items = self._extract_batch(batch)
-                log.info(
-                    "extracted %d items from batch %d (msgs %d-%d)",
-                    len(items),
-                    i // self.batch_size,
-                    i,
-                    i + len(batch) - 1,
-                )
-                # 构建 Memory + 打分
-                memories = []
-                for it in items:
-                    mem = self._build_memory(it, session_id, messages)
-                    if mem is not None:
-                        memories.append(mem)
-                yield memories, batch
-            except Exception as e:
-                log.warning("batch %d failed: %s, skipping", i // self.batch_size, e)
-                yield [], batch  # 失败的批次也要 yield，让 pipeline 推进 cursor
-                continue
+            items = self._extract_batch(batch)
+            log.info(
+                "extracted %d items from batch %d (msgs %d-%d)",
+                len(items),
+                i // self.batch_size,
+                i,
+                i + len(batch) - 1,
+            )
+            # 构建 Memory + 打分
+            memories = []
+            for it in items:
+                mem = self._build_memory(it, session_id, messages)
+                if mem is not None:
+                    memories.append(mem)
+            yield memories, batch
 
     def _extract_batch(self, batch: list[Message]) -> list[dict]:
         """抽取一个 batch，返回原始 dict 列表（未校验）。"""

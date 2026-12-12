@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import time
 import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
@@ -33,6 +35,8 @@ class LLMConfig:
     temperature: float = 0.0
     max_tokens: int = 4096
     timeout: int = 60
+    max_retries: int = 5          # 429/5xx 最多重试次数
+    base_backoff: float = 2.0     # 退避基数（秒），指数增长
 
 
 class OpenAICompatibleClient:
@@ -51,6 +55,9 @@ class OpenAICompatibleClient:
 
         用 system prompt 强制 JSON 输出。如果模型返回的不是合法 JSON，
         extractor 的 _parse 会容错处理。
+
+        429 / 5xx 自动退避重试：优先读服务端 Retry-After / JSON 里的
+        "Retry after Ns"，否则指数退避。
         """
         payload = {
             "model": self.config.model,
@@ -79,17 +86,60 @@ class OpenAICompatibleClient:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"]
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            log.error("LLM API HTTP %d: %s", e.code, err_body[:300])
-            raise RuntimeError(f"LLM API error {e.code}: {err_body[:200]}") from e
-        except urllib.error.URLError as e:
-            log.error("LLM API connection error: %s", e.reason)
-            raise RuntimeError(f"LLM API connection error: {e.reason}") from e
+
+        max_retries = self.config.max_retries
+        base_backoff = self.config.base_backoff
+        last_err: Exception | None = None
+
+        for attempt in range(max_retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    return data["choices"][0]["message"]["content"]
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", errors="replace")
+                retryable = e.code == 429 or 500 <= e.code < 600
+                if not retryable or attempt >= max_retries:
+                    log.error("LLM API HTTP %d: %s", e.code, err_body[:300])
+                    raise RuntimeError(
+                        f"LLM API error {e.code}: {err_body[:200]}"
+                    ) from e
+
+                # 429 优先用 Retry-After header，其次从 body 文本抽 "Retry after Ns"
+                wait = _extract_retry_after(e.headers, err_body)
+                if wait is None:
+                    # 指数退避：base * 2^attempt，加一点抖动避免雷同
+                    wait = base_backoff * (2 ** attempt)
+                log.warning(
+                    "LLM API HTTP %d (attempt %d/%d): backing off %.1fs",
+                    e.code,
+                    attempt + 1,
+                    max_retries,
+                    wait,
+                )
+                time.sleep(wait)
+                last_err = e
+                continue
+            except urllib.error.URLError as e:
+                if attempt >= max_retries:
+                    log.error("LLM API connection error: %s", e.reason)
+                    raise RuntimeError(
+                        f"LLM API connection error: {e.reason}"
+                    ) from e
+                wait = base_backoff * (2 ** attempt)
+                log.warning(
+                    "LLM API connection error (attempt %d/%d): %s, retrying in %.1fs",
+                    attempt + 1,
+                    max_retries,
+                    e.reason,
+                    wait,
+                )
+                time.sleep(wait)
+                last_err = e
+                continue
+
+        # 理论上不会走到这里，兜底
+        raise RuntimeError(f"LLM API exhausted retries: {last_err}")
 
     def complete_json(self, prompt: str) -> list | dict | None:
         """调用模型并尝试解析返回为 JSON。解析失败返回 None。"""
@@ -132,4 +182,27 @@ def _try_parse_json(raw: str) -> list | dict | None:
                 return data
         except json.JSONDecodeError:
             pass
+    return None
+
+
+def _extract_retry_after(headers, body: str) -> float | None:
+    """从 Retry-After header 或 response body 文本里抽退避秒数。
+
+    DeepSeek API 的 429 body 形如：
+      {"error":{"message":"... Retry after 20s.", ...}}
+    没有标准 Retry-After header，需要从 body 文本里抽。
+    """
+    # 1. 标准 Retry-After header
+    if headers is not None:
+        ra = headers.get("Retry-After")
+        if ra:
+            try:
+                return float(ra)
+            except ValueError:
+                pass
+    # 2. 从 body 文本抽 "Retry after Ns" / "retry after N sec" 等
+    if body:
+        m = re.search(r"[Rr]etry\s*[Aa]fter\s*(\d+(?:\.\d+)?)\s*[sS]?", body)
+        if m:
+            return float(m.group(1))
     return None

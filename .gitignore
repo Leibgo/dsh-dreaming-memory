@@ -7,6 +7,7 @@ __pycache__/
 .venv/
 venv/
 env/
+store/
 .pytest_cache/
 .mypy_cache/
 *.egg-info/
@@ -25,10 +26,16 @@ build/
 Thumbs.db
 
 # 项目运行产物
-store/index.json
-store/memory.md
+dsh-plugin/store/
+dsh-plugin/store/index.json
+dsh-plugin/store/memory.md
 *.cursors.json
 dreaming-cursors.json
 
 # 临时
 /tmp/
+
+# 用户配置（含 api_key，不入仓库）
+config.yaml
+config.local.yaml
+!config.example.yaml
