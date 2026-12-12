@@ -1,26 +1,20 @@
 """Pipeline：串联整个记忆整理流程。
 
-reader → redactor → extractor → scorer(在 extractor 内) → deduper → conflict → writer
+逐 session 逐 batch 处理，每批抽完即写 index.json + 推进 cursor。
+中断后重跑从断点继续，不丢已处理结果。
 
-一次 run 的完整流程：
-  1. reader 增量读取所有 session 新消息
-  2. redactor 输入层脱敏
-  3. extractor 调模型抽取 memory（含打分）
-  4. deduper 去重 + 冲突检测
-  5. conflict 标记冲突
-  6. writer 写 index.json + 渲染 memory.md（含输出层脱敏兜底）
-  7. evaluator 过期/降权
-
-返回 RunResult 统计。
+流程（每个 session 内）：
+  read_messages(cursor) → 按 batch_size 分批
+  每批：redactor → extractor → deduper/conflict → writer.write → save_cursor
+  session 处理完 → evaluator 过期/降权
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 
-from adapters.protocol import ChatLogAdapter, Message
+from adapters.protocol import ChatLogAdapter, Message, SessionRef
 from core.extractor import Extractor
 from core.reader import IncrementalReader
 from core.redactor import redact_messages
@@ -38,6 +32,7 @@ class RunResult:
 
     sessions_read: int = 0
     messages_read: int = 0
+    batches_processed: int = 0
     items_extracted: int = 0
     items_after_dedup: int = 0
     conflicts: int = 0
@@ -50,6 +45,7 @@ class RunResult:
     def __str__(self) -> str:
         return (
             f"sessions={self.sessions_read} msgs={self.messages_read} "
+            f"batches={self.batches_processed} "
             f"extracted={self.items_extracted} deduped={self.items_after_dedup} "
             f"conflicts={self.conflicts} accepted={self.accepted} "
             f"rejected={self.rejected_redaction} expired={self.expired} "
@@ -60,8 +56,8 @@ class RunResult:
 class DreamingPipeline:
     """记忆整理 pipeline。
 
-    持有 adapter（读取聊天）、extractor（调模型）、writer（写 store）。
-    run() 执行一轮完整整理。
+    逐 session 逐 batch 处理。每批抽完立刻写 index.json + 推进 cursor。
+    中断后重跑只处理未完成的 session/batch，已写的记忆不丢。
     """
 
     def __init__(
@@ -78,73 +74,100 @@ class DreamingPipeline:
         self.redaction_patterns = redaction_patterns
 
     def run(self) -> RunResult:
-        """执行一轮增量整理。"""
+        """执行一轮增量整理。
+
+        逐 session 处理：读增量消息 → 分批抽取 → 每批写 index.json + 推进 cursor。
+        """
         result = RunResult()
 
-        # 1. 增量读取所有 session
-        try:
-            new_by_session = self.reader.read_all_sessions()
-        except Exception as e:
-            result.errors.append(f"reader: {e}")
-            log.exception("reader failed")
+        sessions = self.adapter.list_sessions()
+        if not sessions:
+            log.info("no sessions found")
             return result
 
-        if not new_by_session:
-            log.info("no new messages, nothing to do")
-            return result
-
-        # 2. 逐 session：脱敏 + 抽取
-        all_new_memories: list[Memory] = []
-        for session_id, messages in new_by_session.items():
-            result.sessions_read += 1
-            result.messages_read += len(messages)
+        for session in sessions:
             try:
-                # 输入层脱敏
-                clean = redact_messages(messages, self.redaction_patterns)
-                # 抽取 + 打分
-                memories = self.extractor.extract(clean)
-                all_new_memories.extend(memories)
-                result.items_extracted += len(memories)
+                self._process_session(session, result)
             except Exception as e:
-                result.errors.append(f"extract {session_id}: {e}")
-                log.warning("extract failed for %s: %s", session_id, e)
+                result.errors.append(f"session {session.id}: {e}")
+                log.exception("session %s failed", session.id)
                 continue
 
-        if not all_new_memories:
-            log.info("no memories extracted")
-            self._expire_decay(result)
-            return result
-
-        # 3. 去重 + 冲突检测（对已有库）
-        existing_list = list(self.writer.load_index().values())
-        to_write, conflicts = apply_dedup(all_new_memories, existing_list)
-        result.items_after_dedup = len(to_write)
-        result.conflicts = len(conflicts)
-
-        # 4. 冲突标记
-        existing_dict = self.writer.load_index()
-        pending = mark_conflicts(conflicts, existing_dict)
-
-        # 5. 写入（含输出层脱敏兜底）
-        # 先写 pending（冲突条目），再写 to_write（新+合并）
-        all_to_write = pending + to_write
-        if all_to_write:
-            accepted, rejected = self.writer.write(all_to_write)
-            result.accepted = accepted
-            result.rejected_redaction = rejected
-
-        # 冲突中被 supersede 的旧条目需要写回
-        if conflicts:
-            self.writer.save_index(existing_dict)
-            self.writer.render_markdown()
-
-        # 6. 过期/降权
+        # 全部 session 处理完后，跑一次过期/降权
         self._expire_decay(result)
 
         log.info("pipeline run: %s", result)
         if result.errors:
             log.warning("errors: %s", result.errors)
         return result
+
+    def _process_session(self, session: SessionRef, result: RunResult) -> None:
+        """处理单个 session：读增量消息，分批抽取，每批写 + 推进 cursor。"""
+        cursor = self.adapter.get_cursor(session)
+        messages = self.adapter.read_messages(session, cursor)
+        if not messages:
+            return
+
+        result.sessions_read += 1
+        result.messages_read += len(messages)
+        log.info(
+            "session %s: %d new messages (cursor=%s)",
+            session.id,
+            len(messages),
+            cursor,
+        )
+
+        # 输入层脱敏（整个 session 的消息一次性脱敏）
+        clean = redact_messages(messages, self.redaction_patterns)
+
+        # 逐批抽取 + 写入
+        for batch_memories, batch_msgs in self.extractor.extract_iter(clean):
+            result.batches_processed += 1
+            result.items_extracted += len(batch_memories)
+
+            if batch_memories:
+                self._write_batch(batch_memories, result)
+
+            # 每批处理完推进 cursor（用这批最后一条消息的 seq）
+            self._advance_cursor(session, batch_msgs)
+
+        # session 处理完，渲染一次 memory.md
+        self.writer.render_markdown()
+
+    def _write_batch(self, memories: list[Memory], result: RunResult) -> None:
+        """写入一批 memory：去重 + 冲突检测 + 写 index.json。"""
+        # 加载当前已有库（每批重新加载，确保去重基于最新状态）
+        existing_dict = self.writer.load_index()
+        existing_list = list(existing_dict.values())
+
+        to_write, conflicts = apply_dedup(memories, existing_list)
+        result.items_after_dedup += len(to_write)
+        result.conflicts += len(conflicts)
+
+        # 冲突标记
+        pending = mark_conflicts(conflicts, existing_dict)
+
+        # 写入（含输出层脱敏兜底）
+        all_to_write = pending + to_write
+        if all_to_write:
+            accepted, rejected = self.writer.write(all_to_write)
+            result.accepted += accepted
+            result.rejected_redaction += rejected
+
+        # 冲突中被 supersede 的旧条目写回
+        if conflicts:
+            self.writer.save_index(existing_dict)
+
+    def _advance_cursor(self, session: SessionRef, batch_msgs: list[Message]) -> None:
+        """用这批消息的最后一条推进 cursor。"""
+        if not batch_msgs:
+            return
+        last = batch_msgs[-1]
+        if last.metadata and "seq" in last.metadata:
+            new_cursor = str(last.metadata["seq"])
+        else:
+            new_cursor = f"{last.timestamp}|{last.id}"
+        self.adapter.save_cursor(session, new_cursor)
 
     def _expire_decay(self, result: RunResult) -> None:
         """过期/降权扫描。"""

@@ -15,8 +15,8 @@ model:
   #   local             - 本地 ollama/vLLM (同 openai_compatible)
   #   mock              - 不调模型，返回空（测试用）
   provider: deepseek
-  base_url: https://api.deepseek.com/v1
-  name: deepseek-chat
+  base_url: https://oneapi.qunhequnhe.com/v1
+  name: glm-5.2
   # API key 从环境变量读，不在配置文件里硬编码
   api_key_env: LLM_API_KEY
   temperature: 0.0

@@ -95,13 +95,23 @@ class Extractor:
         """
         if not messages:
             return []
+        memories: list[Memory] = []
+        for batch_memories, batch_msgs in self.extract_iter(messages):
+            memories.extend(batch_memories)
+        return memories[: self.max_items]
 
-        all_items: list[dict] = []
+    def extract_iter(self, messages: list[Message]):
+        """生成器：按 batch_size 分批调模型，每批 yield (memories, batch_messages)。
+
+        让 pipeline 可以逐批写入 index.json + 推进 cursor，中断不丢已处理结果。
+        """
+        if not messages:
+            return
+        session_id = messages[0].session_id
         for i in range(0, len(messages), self.batch_size):
             batch = messages[i : i + self.batch_size]
             try:
                 items = self._extract_batch(batch)
-                all_items.extend(items)
                 log.info(
                     "extracted %d items from batch %d (msgs %d-%d)",
                     len(items),
@@ -109,18 +119,17 @@ class Extractor:
                     i,
                     i + len(batch) - 1,
                 )
+                # 构建 Memory + 打分
+                memories = []
+                for it in items:
+                    mem = self._build_memory(it, session_id, messages)
+                    if mem is not None:
+                        memories.append(mem)
+                yield memories, batch
             except Exception as e:
                 log.warning("batch %d failed: %s, skipping", i // self.batch_size, e)
+                yield [], batch  # 失败的批次也要 yield，让 pipeline 推进 cursor
                 continue
-
-        # 构建 Memory + 打分
-        memories: list[Memory] = []
-        session_id = messages[0].session_id
-        for it in all_items[: self.max_items]:
-            mem = self._build_memory(it, session_id, messages)
-            if mem is not None:
-                memories.append(mem)
-        return memories
 
     def _extract_batch(self, batch: list[Message]) -> list[dict]:
         """抽取一个 batch，返回原始 dict 列表（未校验）。"""
