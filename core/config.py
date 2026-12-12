@@ -64,8 +64,9 @@ def build_extractor(config: Config) -> Extractor:
 
     if provider == "mock":
         llm = MockLLMClient()
-    elif provider in ("openai_compatible", "openai", "deepseek", "local"):
-        # api_key 优先用配置里直传的，其次走环境变量
+    else:
+        # 不限制 provider：任何值都按 OpenAI 兼容端点处理，
+        # base_url + api_key + model 由配置决定，provider 名只是个标签。
         api_key = model_cfg.get("api_key", "")
         if not api_key:
             api_key = os.environ.get(model_cfg.get("api_key_env", "LLM_API_KEY"), "")
@@ -81,8 +82,6 @@ def build_extractor(config: Config) -> Extractor:
                 base_backoff=model_cfg.get("base_backoff", 2.0),
             )
         )
-    else:
-        raise ValueError(f"unsupported model provider: {provider}")
 
     ext_cfg = config.extraction
     return Extractor(

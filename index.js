@@ -104,10 +104,26 @@ export function apply(ctx, rawConfig) {
     return configFile;
   }
 
+  // Python 解释器选择：
+  // - 优先用插件目录里的 .venv（pyproject 要求 >=3.11 + pyyaml/zstandard）
+  // - .venv 不存在则回退系统 python3（大概率没装 pyyaml，会报 ModuleNotFoundError，
+  //   错误信息会透到 UI，提示用户去项目根目录建 venv 装依赖——见 docs/DETAIL.md）
+  // venv 不进 npm 包（.npmignore 排除），需要用户在项目根目录手动建。
+  const VENV_DIR = resolve(PROJECT_ROOT, '.venv');
+  const VENV_PYTHON = resolve(VENV_DIR, 'bin', 'python');
+  const VENV_PYTHON_WIN = resolve(VENV_DIR, 'Scripts', 'python.exe');
+  const venvPython = existsSync(VENV_PYTHON) ? VENV_PYTHON
+    : existsSync(VENV_PYTHON_WIN) ? VENV_PYTHON_WIN : null;
+
   async function runOnce() {
     // config.yaml 是唯一配置源：UI 保存时同步写它，运行时直接读它。
     const configFile = ensureConfigYaml();
-    const pythonExe = 'python3';
+    // venv 不存在就回退系统 python3，大概率没装 pyyaml，报错会透到 UI 提示用户装依赖。
+    const pythonExe = venvPython || 'python3';
+    if (!venvPython) {
+      console.warn('[dreaming-memory] .venv 未找到，回退系统 python3。' +
+        '若报 ModuleNotFoundError，请在插件目录执行：python -m venv .venv && .venv/bin/pip install pyyaml zstandard');
+    }
     const scriptPath = resolve(PROJECT_ROOT, 'run_from_config.py');
 
     console.log('[dreaming-memory] starting pipeline run, config:', configFile);

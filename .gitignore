@@ -26,9 +26,6 @@ build/
 Thumbs.db
 
 # 项目运行产物
-dsh-plugin/store/
-dsh-plugin/store/index.json
-dsh-plugin/store/memory.md
 *.cursors.json
 dreaming-cursors.json
 

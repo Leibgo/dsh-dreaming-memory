@@ -27,6 +27,8 @@ window.__ModuleLoader__.load({
           failed: '✗ 失败',
           resultTitle: '运行结果',
           errorTitle: '错误',
+          depHintTitle: '缺少 Python 依赖',
+          depHintBody: 'Pipeline 需要 pyyaml 和 zstandard。在插件目录（run_from_config.py 所在目录）执行：',
         }
       : {
           title: 'Dreaming memory',
@@ -37,6 +39,8 @@ window.__ModuleLoader__.load({
           failed: '✗ failed',
           resultTitle: 'Result',
           errorTitle: 'Error',
+          depHintTitle: 'Missing Python dependency',
+          depHintBody: 'Pipeline needs pyyaml and zstandard. Run this in the plugin directory (where run_from_config.py lives):',
         };
 
     // --- 侧边栏图标组件 ---
@@ -780,6 +784,39 @@ window.__ModuleLoader__.load({
               whiteSpace: 'pre-wrap', wordBreak: 'break-word',
             },
           }, JSON.stringify(result, null, 2)),
+        ]),
+
+        // 依赖缺失提示：stderr 里匹配 No module named 时给安装命令
+        result && !result.ok && /No module named/.test(result.stderr || '') && h('div', {
+          key: 'dep-hint',
+          style: {
+            ...cardStyle,
+            background: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 8%, var(--dsw-alias-settings-card-fill))',
+            borderColor: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 30%, transparent)',
+          },
+        }, [
+          h('div', {
+            key: 'dep-hint-title',
+            style: { fontSize: '13px', fontWeight: 600, marginBottom: '8px',
+              color: 'var(--dsw-alias-label-primary)' },
+          }, t.depHintTitle),
+          h('div', {
+            key: 'dep-hint-body',
+            style: { fontSize: '13px', lineHeight: '18px', marginBottom: '10px',
+              color: 'var(--dsw-alias-label-secondary)' },
+          }, t.depHintBody),
+          h('pre', {
+            key: 'dep-hint-cmd',
+            style: {
+              margin: '0', fontSize: '12px', lineHeight: '18px',
+              padding: '10px', borderRadius: '6px',
+              background: 'var(--dsw-alias-bg-layer-3)',
+              color: 'var(--dsw-alias-label-primary)',
+              whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+            },
+          }, ZH
+            ? 'cd <插件目录>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <插件目录>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'
+            : 'cd <plugin dir>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <plugin dir>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'),
         ]),
 
         // 错误
