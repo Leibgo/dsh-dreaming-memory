@@ -1,7 +1,7 @@
 {
-  "name": "dsh-dreaming-memory",
+  "name": "@local/dreaming-memory",
   "version": "0.1.0",
-  "private": false,
+  "private": true,
   "type": "module",
   "exports": {
     ".": "./index.js",
