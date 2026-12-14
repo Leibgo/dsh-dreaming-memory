@@ -24,8 +24,8 @@ def now_iso() -> str:
 
 
 def gen_run_id() -> str:
-    """生成 run_id：时间戳 + 短 uuid，便于排序和去重。"""
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    """生成 run_id：本地时间戳 + 短 uuid，便于排序和去重。"""
+    ts = datetime.now().astimezone().strftime("%Y%m%d%H%M%S")
     short = uuid.uuid4().hex[:8]
     return f"{ts}-{short}"
 

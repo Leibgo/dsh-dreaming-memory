@@ -110,7 +110,10 @@ class DeepSeekHarnessAdapter(ChatLogAdapter):
             json.dump(self._cursors, f, ensure_ascii=False, indent=2)
 
     def list_sessions(self) -> list[SessionRef]:
-        """遍历 ~/.dsh/sessions/<encoded-cwd>/session-<uuid>/ 找所有 session.v4.jsonl.zstd。"""
+        """遍历 ~/.dsh/sessions/<encoded-cwd>/session-<uuid>/ 找所有 session.v4.jsonl.zstd。
+
+        按 session 创建时间从早到晚排序，保证先整理最早的对话。
+        """
         refs: list[SessionRef] = []
         if not self.sessions_root.exists():
             return refs
@@ -129,10 +132,41 @@ class DeepSeekHarnessAdapter(ChatLogAdapter):
                 jsonl = session_dir / "session.v4.jsonl.zstd"
                 if jsonl.exists():
                     sid = session_dir.name  # session-<uuid>
+                    created_at = self._read_session_created_at(jsonl)
+                    if created_at is None:
+                        # 读不到 createdAt 时退回文件修改时间
+                        created_at = int(jsonl.stat().st_mtime * 1000)
                     refs.append(
-                        SessionRef(id=sid, metadata={"path": str(jsonl), "cwd": cwd})
+                        SessionRef(
+                            id=sid,
+                            metadata={
+                                "path": str(jsonl),
+                                "cwd": cwd,
+                                "created_at": created_at,
+                            },
+                        )
                     )
+        refs.sort(key=lambda r: (r.metadata.get("created_at") or 0, r.id))
         return refs
+
+    @staticmethod
+    def _read_session_created_at(jsonl: Path) -> int | None:
+        """从 session 文件首行读 createdAt（毫秒时间戳）。"""
+        if not HAS_ZSTD:
+            return None
+        try:
+            dctx = zstandard.ZstdDecompressor()
+            with jsonl.open("rb") as fh:
+                with dctx.stream_reader(fh) as reader:
+                    raw = reader.read(4096)
+            first_line = raw.decode("utf-8", errors="ignore").splitlines()[0]
+            event = json.loads(first_line)
+            created_at = event.get("createdAt")
+            if isinstance(created_at, (int, float)):
+                return int(created_at)
+        except (OSError, ValueError, json.JSONDecodeError, IndexError):
+            pass
+        return None
 
     def _read_events(self, jsonl_path: Path) -> list[dict]:
         """读 zstd 压缩的 JSONL，返回事件列表。"""

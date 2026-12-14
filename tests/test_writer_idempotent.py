@@ -18,6 +18,14 @@ def _mem(mid: str, content: str = "test") -> Memory:
     )
 
 
+def test_now_iso_uses_local_timezone():
+    """写入的时间戳使用本地时区偏移。"""
+    from datetime import datetime
+
+    t = datetime.fromisoformat(Memory.now_iso())
+    assert t.utcoffset() == datetime.now().astimezone().utcoffset()
+
+
 def test_write_idempotent_same_id(tmp_path):
     """相同 id 重复写入，index.json 中只有一条。"""
     writer = MemoryWriter(str(tmp_path))

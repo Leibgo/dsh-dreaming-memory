@@ -132,7 +132,7 @@ class Extractor:
             # 构建 Memory + 打分
             memories = []
             for it in items:
-                mem = self._build_memory(it, session_id, messages)
+                mem = self._build_memory(it, session_id, batch)
                 if mem is not None:
                     memories.append(mem)
             yield memories, batch
@@ -221,9 +221,9 @@ class Extractor:
         confidence = float(item.get("confidence", 0.5))
         tags = item.get("tags", [])
 
-        # source_refs：指向 session 里所有消息（粗粒度，后续 deduper 会收窄）
-        # 为避免 id 爆炸，只记 session_id + 消息 id 的前几条
-        refs = [f"{session_id}:{m.id}" for m in messages[:5] if m.content]
+        # source_refs：指向真正送进模型的这一批消息，便于回查原话。
+        # 传入的 messages 就是当前 batch，不再取整个 session 的前几条。
+        refs = [f"{session_id}:{m.id}" for m in messages if m.content]
 
         # 稳定 id：hash(type + content)，避免重复抽取产生新 id
         import hashlib

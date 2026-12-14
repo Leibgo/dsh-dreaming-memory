@@ -121,6 +121,17 @@ def test_extract_source_refs_have_session_id():
     assert memories[0].source_refs[0].startswith("s1:")
 
 
+def test_extract_source_refs_point_to_current_batch():
+    """source_refs 应指向产生该记忆的那批消息，而不是 session 开头几条。"""
+    response = '[{"type": "fact", "content": "x", "confidence": 0.5}]'
+    ext = Extractor(MockLLMClient(response), batch_size=2)
+    msgs = [_msg("user", f"msg {i}", mid=f"m{i}") for i in range(4)]
+    memories = ext.extract(msgs)
+    assert len(memories) == 2
+    assert memories[0].source_refs == ["s1:m0", "s1:m1"]
+    assert memories[1].source_refs == ["s1:m2", "s1:m3"]
+
+
 def test_extract_batch_chunking():
     """消息数超过 batch_size 时分批调模型。"""
     from core.llm_client import LLMResponse

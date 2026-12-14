@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -41,7 +41,8 @@ class Memory:
 
     @staticmethod
     def now_iso() -> str:
-        return datetime.now(timezone.utc).isoformat()
+        """本地时区的 ISO 时间字符串（带偏移，如 +08:00）。"""
+        return datetime.now().astimezone().isoformat()
 
     def to_dict(self) -> dict:
         d = asdict(self)

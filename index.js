@@ -259,6 +259,30 @@ export function apply(ctx, rawConfig) {
     return records;
   }
 
+  // 审计记录落盘统一存 UTC（ISO + Z），排序和跨时区比较都稳定。
+  // 查询/统计返回前转成本地时间的 ISO 字符串（带偏移，如 +08:00），
+  // 调用方拿到后不用再自己换算。
+  function toLocalIso(value) {
+    if (!value) return value;
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return value;
+    const pad = (n) => String(n).padStart(2, '0');
+    const offset = -d.getTimezoneOffset();
+    const sign = offset >= 0 ? '+' : '-';
+    const abs = Math.abs(offset);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      + `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      + `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  }
+
+  function withLocalTimes(records) {
+    return records.map((r) => ({
+      ...r,
+      started_at: toLocalIso(r.started_at),
+      finished_at: toLocalIso(r.finished_at),
+    }));
+  }
+
   // --- 配置读写 ---
   // configEditor 通过 ctx.get('configEditor') 拿。
   // entry 不能直接用 ctx.fiber.entry——configEditor.entries() 过滤的是
@@ -444,6 +468,7 @@ export function apply(ctx, rawConfig) {
     ctx.connection.fetch.register({
       path: ROUTE_AUDIT,
       methods: ['GET'],
+      requestBody: 'buffered',
       fetch: async (req) => {
         try {
           const url = new URL(req.url, 'http://localhost');
@@ -471,7 +496,7 @@ export function apply(ctx, rawConfig) {
           records.sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
           records = records.slice(0, limit || 50);
 
-          return Response.json({ ok: true, records, count: records.length });
+          return Response.json({ ok: true, records: withLocalTimes(records), count: records.length });
         } catch (e) {
           return Response.json({ ok: false, error: e.message });
         }
@@ -486,6 +511,7 @@ export function apply(ctx, rawConfig) {
     ctx.connection.fetch.register({
       path: ROUTE_COST,
       methods: ['GET'],
+      requestBody: 'buffered',
       fetch: async (req) => {
         try {
           const url = new URL(req.url, 'http://localhost');
@@ -512,7 +538,7 @@ export function apply(ctx, rawConfig) {
             avg_cost: records.length ? Math.round(total_cost / records.length * 1e6) / 1e6 : 0,
             avg_tokens: records.length ? Math.floor(total_tokens / records.length) : 0,
           };
-          return Response.json({ ok: true, stats, recent_runs: records });
+          return Response.json({ ok: true, stats, recent_runs: withLocalTimes(records) });
         } catch (e) {
           return Response.json({ ok: false, error: e.message });
         }

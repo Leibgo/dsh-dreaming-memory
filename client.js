@@ -65,6 +65,9 @@ window.__ModuleLoader__.load({
           tabSafety: '运行安全',
           tabAudit: '审计日志',
           tabCost: '费用统计',
+          // 运行中的记忆流动动画
+          flowing: '记忆正在流动…',
+          issueHint: '遇到问题，欢迎提issue：',
         }
       : {
           title: 'Dreaming memory',
@@ -110,6 +113,8 @@ window.__ModuleLoader__.load({
           tabSafety: 'Safety',
           tabAudit: 'Audit Log',
           tabCost: 'Cost Stats',
+          flowing: 'Memories are flowing…',
+          issueHint: 'Run into a problem? Open an issue: ',
         };
 
     // --- 侧边栏图标组件 ---
@@ -141,6 +146,334 @@ window.__ModuleLoader__.load({
           d: 'M9 8 L14 8 M9 12 L15 12 M9 16 L13 16',
           stroke, 'stroke-width': 1, opacity: 0.5, fill: 'none',
         }),
+      ]);
+    }
+
+    // 项目 issue 地址（按钮下方展示）
+    const ISSUES_URL = 'https://github.com/Leibgo/dsh-dreaming-memory/issues';
+    const GITHUB_MARK = 'M12 .3a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .3';
+
+    // --- 运行中的「记忆流动」动画 ---
+    // 纯 canvas 2D 透视投影：记忆碎片沿螺旋轨道汇入中心，深色玻璃面板营造 3D 流动感。
+    // 独立组件，必须在工厂顶层定义，避免每次渲染重建导致动画重启。
+    function MemoryFlow({ label, elapsed }) {
+      const wrapRef = React.useRef(null);
+      const canvasRef = React.useRef(null);
+
+      React.useEffect(() => {
+        const wrap = wrapRef.current;
+        const canvas = canvasRef.current;
+        if (!wrap || !canvas) return;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        const reduceMotion = typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const TAU = Math.PI * 2;
+        const COLORS = ['#7db4ff', '#63e6ff', '#b28dff', '#ffffff'];
+        const particles = [];
+        let seed = 20240521;
+        // 固定序列伪随机：面板重绘时布局不跳变
+        function rand() {
+          seed ^= seed << 13;
+          seed ^= seed >>> 17;
+          seed ^= seed << 5;
+          return ((seed >>> 0) % 100000) / 100000;
+        }
+
+        function resetParticle(p, initial) {
+          p.angle = rand() * TAU;
+          p.radius = initial ? 0.12 + rand() * 0.8 : 0.72 + rand() * 0.2;
+          p.z = -0.55 + rand() * 1.1;
+          p.speed = 0.0022 + rand() * 0.0038;
+          p.size = 1.1 + rand() * 2.1;
+          p.alpha = 0.35 + rand() * 0.65;
+          p.color = COLORS[Math.floor(rand() * COLORS.length)];
+          p.kind = rand() < 0.2 ? 'card' : 'dot';
+          p.tilt = (rand() - 0.5) * 0.8;
+          p.prevX = null;
+          p.prevY = null;
+        }
+
+        function ensureParticles(count) {
+          while (particles.length < count) {
+            const p = {};
+            resetParticle(p, true);
+            particles.push(p);
+          }
+          if (particles.length > count) particles.length = count;
+        }
+
+        let w = 0;
+        let h = 0;
+        let dpr = 1;
+
+        function resize() {
+          const rect = wrap.getBoundingClientRect();
+          w = Math.max(1, Math.round(rect.width));
+          h = Math.max(1, Math.round(rect.height));
+          dpr = Math.min(window.devicePixelRatio || 1, 2);
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+          canvas.style.width = w + 'px';
+          canvas.style.height = h + 'px';
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ensureParticles(Math.min(170, Math.max(70, Math.round((w * h) / 650))));
+        }
+
+        function roundRect(x, y, rw, rh, r) {
+          const rr = Math.min(r, rw / 2, rh / 2);
+          ctx.beginPath();
+          ctx.moveTo(x + rr, y);
+          ctx.arcTo(x + rw, y, x + rw, y + rh, rr);
+          ctx.arcTo(x + rw, y + rh, x, y + rh, rr);
+          ctx.arcTo(x, y + rh, x, y, rr);
+          ctx.arcTo(x, y, x + rw, y, rr);
+          ctx.closePath();
+        }
+
+        let last = 0;
+
+        function draw(now) {
+          const dt = last ? Math.min(2.2, (now - last) / 16.667) : 1;
+          last = now;
+          const coreX = w * 0.52;
+          const coreY = h * 0.5;
+          const xSpan = w * 0.38;
+          const ySpan = h * 0.46;
+
+          ctx.clearRect(0, 0, w, h);
+
+          // 轨道环：给漩涡一个透视参考
+          ctx.save();
+          ctx.strokeStyle = 'rgba(125, 180, 255, 0.16)';
+          ctx.lineWidth = 1;
+          const rings = [0.42, 0.68, 0.94];
+          for (let i = 0; i < rings.length; i++) {
+            const r = rings[i];
+            ctx.globalAlpha = 0.35 - i * 0.08;
+            ctx.beginPath();
+            ctx.ellipse(coreX, coreY, r * xSpan, r * ySpan, 0, 0, TAU);
+            ctx.stroke();
+          }
+          ctx.restore();
+
+          // 更新并投影粒子
+          for (let i = 0; i < particles.length; i++) {
+            const p = particles[i];
+            const decay = Math.max(0, 1 - p.speed * dt);
+            p.radius *= decay;
+            p.z *= decay;
+            p.angle += (0.004 + 0.012 / (p.radius + 0.2)) * dt;
+            if (p.radius < 0.09) resetParticle(p, false);
+
+            const persp = 1 / (1 + p.z * 0.45);
+            const sx = coreX + Math.cos(p.angle) * p.radius * xSpan * persp;
+            const sy = coreY + Math.sin(p.angle) * p.radius * ySpan * persp;
+            p.sx = sx;
+            p.sy = sy;
+            p.persp = persp;
+            p.p = p.radius * persp;
+          }
+
+          // 按深度排序，远的先画
+          const ordered = particles.slice().sort((a, b) => b.z - a.z);
+
+          for (let i = 0; i < ordered.length; i++) {
+            const p = ordered[i];
+            const near = 1 / (1 + p.z * 0.45);
+            const fade = Math.max(0, Math.min(1, p.p * 1.3));
+            const alpha = p.alpha * fade;
+            if (alpha <= 0.01) continue;
+
+            ctx.save();
+            ctx.globalCompositeOperation = 'lighter';
+
+            // 尾迹：从上一帧位置连到当前位置
+            if (p.prevX !== null) {
+              ctx.strokeStyle = p.color;
+              ctx.globalAlpha = alpha * 0.32;
+              ctx.lineWidth = Math.max(0.6, p.size * 0.7 * near);
+              ctx.beginPath();
+              ctx.moveTo(p.prevX, p.prevY);
+              ctx.lineTo(p.sx, p.sy);
+              ctx.stroke();
+            }
+
+            const size = p.size * near;
+            if (p.kind === 'card') {
+              const cw = Math.max(5, size * 4.6);
+              const ch = Math.max(3.5, size * 3);
+              ctx.globalAlpha = alpha * 0.16;
+              ctx.fillStyle = p.color;
+              ctx.strokeStyle = p.color;
+              ctx.lineWidth = 0.8;
+              ctx.translate(p.sx, p.sy);
+              ctx.rotate(p.tilt + p.angle * 0.35);
+              roundRect(-cw / 2, -ch / 2, cw, ch, 1.4);
+              ctx.fill();
+              ctx.globalAlpha = alpha * 0.75;
+              roundRect(-cw / 2, -ch / 2, cw, ch, 1.4);
+              ctx.stroke();
+              // 卡片上的两条「记忆行」
+              ctx.globalAlpha = alpha * 0.55;
+              ctx.beginPath();
+              ctx.moveTo(-cw * 0.3, -ch * 0.16);
+              ctx.lineTo(cw * 0.28, -ch * 0.16);
+              ctx.moveTo(-cw * 0.3, ch * 0.18);
+              ctx.lineTo(cw * 0.1, ch * 0.18);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = p.color;
+              ctx.globalAlpha = alpha * 0.18;
+              ctx.beginPath();
+              ctx.arc(p.sx, p.sy, size * 2.6, 0, TAU);
+              ctx.fill();
+              ctx.globalAlpha = alpha;
+              ctx.beginPath();
+              ctx.arc(p.sx, p.sy, size, 0, TAU);
+              ctx.fill();
+            }
+            ctx.restore();
+
+            p.prevX = p.sx;
+            p.prevY = p.sy;
+          }
+
+          // 中心核心：呼吸光晕 + 两圈旋转轨道
+          const pulse = 0.82 + 0.18 * Math.sin(now / 420);
+          const coreR = Math.min(w, h) * 0.32 * pulse;
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          const glow = ctx.createRadialGradient(coreX, coreY, 0, coreX, coreY, coreR);
+          glow.addColorStop(0, 'rgba(255, 255, 255, 0.55)');
+          glow.addColorStop(0.25, 'rgba(125, 180, 255, 0.35)');
+          glow.addColorStop(0.55, 'rgba(99, 230, 255, 0.12)');
+          glow.addColorStop(1, 'rgba(99, 230, 255, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(coreX, coreY, coreR, 0, TAU);
+          ctx.fill();
+
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+          ctx.lineWidth = 1;
+          for (let i = 0; i < 2; i++) {
+            const rot = (now / 2600) * (i === 0 ? 1 : -1) + i * 0.9;
+            ctx.globalAlpha = i === 0 ? 0.55 : 0.32;
+            ctx.beginPath();
+            ctx.ellipse(coreX, coreY, xSpan * (0.14 + i * 0.07), ySpan * (0.14 + i * 0.07), rot, 0, TAU);
+            ctx.stroke();
+          }
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.beginPath();
+          ctx.arc(coreX, coreY, Math.max(1.6, Math.min(w, h) * 0.016), 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        let raf = 0;
+        function frame(now) {
+          if (w > 0 && h > 0) draw(now);
+          raf = requestAnimationFrame(frame);
+        }
+
+        resize();
+        if (reduceMotion) {
+          draw(0); // 静态一帧
+        } else {
+          raf = requestAnimationFrame(frame);
+        }
+
+        let ro = null;
+        const onResize = () => {
+          resize();
+          if (reduceMotion) draw(0);
+        };
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(onResize);
+          ro.observe(wrap);
+        } else {
+          window.addEventListener('resize', onResize);
+        }
+
+        return () => {
+          cancelAnimationFrame(raf);
+          if (ro) ro.disconnect();
+          else window.removeEventListener('resize', onResize);
+        };
+      }, []);
+
+      const fmt = (sec) => {
+        const s = Math.max(0, Math.floor(sec || 0));
+        return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+      };
+
+      return h('div', {
+        ref: wrapRef,
+        style: {
+          position: 'relative',
+          height: '150px',
+          marginTop: '12px',
+          borderRadius: '10px',
+          overflow: 'hidden',
+          background: 'linear-gradient(135deg, #0b1226 0%, #111b3c 45%, #0a0f24 100%)',
+          border: '0.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 38%, transparent)',
+          boxShadow: '0 6px 20px rgba(15, 25, 60, 0.18), inset 0 1px 0 rgba(255,255,255,0.06)',
+        },
+      }, [
+        h('style', {
+          key: 'style',
+          dangerouslySetInnerHTML: {
+            __html: '@keyframes dm-flow-pulse{0%,100%{opacity:.45;transform:scale(.82)}50%{opacity:1;transform:scale(1)}}',
+          },
+        }),
+        h('canvas', {
+          key: 'canvas',
+          ref: canvasRef,
+          style: { position: 'absolute', inset: 0, display: 'block' },
+          'aria-hidden': true,
+        }),
+        h('div', {
+          key: 'overlay',
+          style: {
+            position: 'absolute', inset: 0, padding: '12px 14px',
+            display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
+            pointerEvents: 'none', color: '#fff',
+            fontFamily: 'var(--dsw-font-family)',
+          },
+        }, [
+          h('div', {
+            key: 'top',
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' },
+          }, [
+            h('div', {
+              key: 'label',
+              style: { display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '12px',
+                color: 'rgba(255,255,255,0.86)', textShadow: '0 1px 6px rgba(0,0,0,0.45)' },
+            }, [
+              h('span', {
+                key: 'dot',
+                style: {
+                  width: '7px', height: '7px', borderRadius: '50%', flex: 'none',
+                  background: '#7db4ff', boxShadow: '0 0 10px #63e6ff',
+                  animation: 'dm-flow-pulse 1.25s ease-in-out infinite',
+                },
+              }),
+              h('span', { key: 'text' }, label),
+            ]),
+            h('span', {
+              key: 'elapsed',
+              style: { fontSize: '11px', fontFamily: 'var(--ds-font-family-code)',
+                color: 'rgba(255,255,255,0.58)', letterSpacing: '0.04em' },
+            }, fmt(elapsed)),
+          ]),
+          h('div', {
+            key: 'bottom',
+            style: { fontSize: '11px', color: 'rgba(255,255,255,0.38)',
+              textShadow: '0 1px 6px rgba(0,0,0,0.4)' },
+          }, ZH ? '会话日志 → 抽取 → 长期记忆' : 'session logs → extraction → long-term memory'),
+        ]),
       ]);
     }
 
@@ -198,6 +531,20 @@ window.__ModuleLoader__.load({
       const [costStats, setCostStats] = React.useState(null); // 费用统计
       const [costLoading, setCostLoading] = React.useState(false);
       const [activeTab, setActiveTab] = React.useState('run'); // 当前激活的 Tab：run / llm / safety / audit / cost
+      const [elapsed, setElapsed] = React.useState(0); // 本轮运行已用秒数
+
+      // 运行中计时，供动画面板显示耗时
+      React.useEffect(() => {
+        if (!running) {
+          setElapsed(0);
+          return undefined;
+        }
+        const startedAt = Date.now();
+        const timer = setInterval(() => {
+          setElapsed(Math.floor((Date.now() - startedAt) / 1000));
+        }, 1000);
+        return () => clearInterval(timer);
+      }, [running]);
 
       // 加载配置
       React.useEffect(() => {
@@ -248,7 +595,9 @@ window.__ModuleLoader__.load({
         try {
           const resp = await fetch('/api/dreaming-run', { method: 'POST' });
           const res = await safeJson(resp);
-          if (res.ok && res.stdout) {
+          // stdout 里有结构化结果时永远优先解析，不能只看 exit code：
+          // 熔断/中断/报错时 pipeline 以非零退出，但 stdout 仍带 llm_calls/tokens/cost。
+          if (res.stdout) {
             try {
               setResult(JSON.parse(res.stdout));
             } catch {
@@ -318,6 +667,12 @@ window.__ModuleLoader__.load({
           setCostLoading(false);
         }
       }
+
+      // 切到审计/费用 Tab 或 run 结束后自动拉取，避免页面停在空态等用户手动点刷新
+      React.useEffect(() => {
+        if (activeTab === 'audit') loadAudit();
+        else if (activeTab === 'cost') loadCost();
+      }, [activeTab, result]);
 
       const cardStyle = {
         border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
@@ -749,6 +1104,13 @@ window.__ModuleLoader__.load({
 
             renderStorePathField(),
 
+            // 运行中展示记忆流动动画
+            running && h(MemoryFlow, {
+              key: 'memory-flow',
+              label: t.flowing,
+              elapsed,
+            }),
+
             h('div', {
               key: 'actions',
               style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '8px' },
@@ -837,6 +1199,35 @@ window.__ModuleLoader__.load({
                     : 'var(--dsw-alias-state-error-primary)',
                 },
               }, result.ok ? t.done : t.failed),
+            ]),
+
+            // 问题反馈入口：放在按钮行下面，运行动画出现时只会把它向下推，不会遮住
+            h('div', {
+              key: 'issue-row',
+              style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px',
+                marginTop: '16px', paddingTop: '14px',
+                borderTop: '0.5px solid var(--dsw-alias-border-l4)',
+                fontSize: '12px', lineHeight: '18px',
+                color: 'var(--dsw-alias-label-secondary)' },
+            }, [
+              h('span', { key: 'hint' }, t.issueHint),
+              h('a', {
+                key: 'issue-link',
+                href: ISSUES_URL,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                style: { display: 'inline-flex', alignItems: 'center', gap: '5px',
+                  color: 'var(--dsw-alias-state-business-primary)', textDecoration: 'none' },
+                onMouseEnter(e) { e.currentTarget.style.textDecoration = 'underline'; },
+                onMouseLeave(e) { e.currentTarget.style.textDecoration = 'none'; },
+              }, [
+                h('svg', {
+                  key: 'gh',
+                  viewBox: '0 0 24 24', width: 14, height: 14, 'aria-hidden': true,
+                  style: { flex: 'none' },
+                }, h('path', { d: GITHUB_MARK, fill: 'currentColor' })),
+                h('span', { key: 'url' }, 'github.com/Leibgo/dsh-dreaming-memory/issues'),
+              ]),
             ]),
           ]),
 
@@ -1195,7 +1586,11 @@ window.__ModuleLoader__.load({
                   }, [
                     h('div', { key: 'row1', style: { display: 'flex', justifyContent: 'space-between' } }, [
                       h('span', { key: 'time', style: { color: 'var(--dsw-alias-label-tertiary)' } },
-                        (r.started_at || '').slice(0, 19).replace('T', ' ')),
+                        (() => {
+                          if (!r.started_at) return '';
+                          const d = new Date(r.started_at);
+                          return isNaN(d.getTime()) ? r.started_at : d.toLocaleString();
+                        })()),
                       h('span', { key: 'status', style: { color: statusColor, fontWeight: 500 } }, statusLabel),
                     ]),
                     h('div', { key: 'row2', style: { color: 'var(--dsw-alias-label-secondary)', marginTop: '2px' } },
