@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>dsh-dreaming-memory · AI 长期记忆系统架构</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: 'Inter', -apple-system, sans-serif;
+    background: #f7f7f5;
+    padding: 0;
+    color: #1a1a1a;
+  }
+  .wrap {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 32px 24px 48px;
+  }
+  .title-block { margin-bottom: 20px; }
+  h1 {
+    font-family: 'Inter', sans-serif;
+    font-size: 24px;
+    font-weight: 700;
+    color: #111;
+    letter-spacing: -0.02em;
+  }
+  .subtitle {
+    font-size: 13px;
+    color: #888;
+    margin-top: 4px;
+  }
+  .diagram-card {
+    background: #ffffff;
+    border-radius: 16px;
+    border: 1px solid #eaeaea;
+    padding: 24px 16px 16px;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.04);
+  }
+  svg { display: block; width: 100%; height: auto; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 24px;
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid #f0f0f0;
+    justify-content: center;
+  }
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: #666;
+  }
+  .legend-line {
+    width: 24px; height: 0;
+    border-radius: 2px;
+  }
+  .dl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 14px;
+    padding: 8px 18px;
+    font-family: 'Inter', sans-serif;
+    font-size: 13px;
+    font-weight: 500;
+    color: #fff;
+    background: #111;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background .15s;
+  }
+  .dl-btn:hover { background: #333; }
+  .dl-btn:active { transform: translateY(1px); }
+  .dl-btn[disabled] { opacity: .5; cursor: wait; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="title-block">
+    <h1>dsh-dreaming-memory · AI 长期记忆系统架构</h1>
+    <div class="subtitle">IdleScheduler 触发 → 读取会话日志 → 脱敏抽取打分去重写入 → 检索注入 → 下一轮对话反馈闭环</div>
+    <button class="dl-btn" id="dl-btn" type="button">⬇ 下载 PNG</button>
+  </div>
+  <div class="diagram-card">
+    <svg viewBox="0 0 1200 680" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="m-main" markerWidth="10" markerHeight="8" refX="8" refY="3.5" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M0,0 L8,3.5 L0,7" fill="#e8753a"/>
+        </marker>
+        <marker id="m-inner" markerWidth="9" markerHeight="7" refX="7" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M0,0 L7,3 L0,6" fill="#555"/>
+        </marker>
+        <marker id="m-inner-rev" markerWidth="9" markerHeight="7" refX="1" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M7,0 L0,3 L7,6" fill="#555"/>
+        </marker>
+        <marker id="m-loop" markerWidth="10" markerHeight="8" refX="8" refY="3.5" orient="auto" markerUnits="userSpaceOnUse">
+          <path d="M0,0 L8,3.5 L0,7" fill="#4a7ab8"/>
+        </marker>
+        <filter id="card-shadow" x="-10%" y="-10%" width="120%" height="135%">
+          <feDropShadow dx="0" dy="1" stdDeviation="1.5" flood-color="#000" flood-opacity="0.07"/>
+        </filter>
+      </defs>
+
+      <rect x="0" y="0" width="1200" height="680" fill="#ffffff"/>
+
+      <!-- ===== 三列区块背景 ===== -->
+      <rect x="30" y="30" width="310" height="470" rx="12" fill="#faf8f2" stroke="#ece8de" stroke-width="1"/>
+      <text x="48" y="56" font-family="'Inter',sans-serif" font-size="12" font-weight="700" fill="#888" letter-spacing="0.5">INPUT &amp; TRIGGER</text>
+      <text x="48" y="72" font-family="'Inter',sans-serif" font-size="10.5" fill="#aaa">输入与触发</text>
+
+      <rect x="360" y="30" width="520" height="470" rx="12" fill="#f8f8f6" stroke="#ebebeb" stroke-width="1"/>
+      <text x="378" y="56" font-family="'Inter',sans-serif" font-size="12" font-weight="700" fill="#888" letter-spacing="0.5">MEMORY PROCESSING</text>
+      <text x="378" y="72" font-family="'Inter',sans-serif" font-size="10.5" fill="#aaa">核心记忆处理</text>
+
+      <rect x="900" y="30" width="270" height="470" rx="12" fill="#f4f7fa" stroke="#e0e8f0" stroke-width="1"/>
+      <text x="918" y="56" font-family="'Inter',sans-serif" font-size="12" font-weight="700" fill="#888" letter-spacing="0.5">OUTPUT &amp; FEEDBACK</text>
+      <text x="918" y="72" font-family="'Inter',sans-serif" font-size="10.5" fill="#aaa">检索与输出</text>
+
+      <!-- ===== 连线层 ===== -->
+      <!-- 主数据流：IdleScheduler → Adapter -->
+      <path d="M 185 165 L 185 198" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <!-- Adapter → Redactor（跨列） -->
+      <path d="M 290 232 L 426 232" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <text x="330" y="224" font-family="'Inter',sans-serif" font-size="9.5" fill="#aaa">增量消息</text>
+      <!-- Redactor → Extractor -->
+      <path d="M 530 264 L 530 293" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <text x="540" y="283" font-family="'Inter',sans-serif" font-size="9.5" fill="#aaa">脱敏后</text>
+      <!-- Extractor → Deduper -->
+      <path d="M 530 360 L 530 386" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <text x="540" y="377" font-family="'Inter',sans-serif" font-size="9.5" fill="#aaa">抽取后</text>
+      <!-- Deduper → Writer -->
+      <path d="M 530 453 L 530 481" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <text x="540" y="472" font-family="'Inter',sans-serif" font-size="9.5" fill="#aaa">去重后</text>
+      <!-- Writer → Store（折线向右） -->
+      <path d="M 600 514 L 660 514 L 660 382 L 698 382" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <!-- Store → Retriever（跨列，折线上行） -->
+      <path d="M 850 382 L 880 382 L 880 232 L 933 232" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <!-- Retriever → Injector -->
+      <path d="M 1035 265 L 1035 298" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+      <!-- Injector → User -->
+      <path d="M 1035 365 L 1035 398" stroke="#e8753a" stroke-width="2.5" fill="none" marker-end="url(#m-main)"/>
+
+      <!-- 内部交互：Extractor ↔ Scorer（双向） -->
+      <path d="M 605 328 L 697 328" stroke="#555" stroke-width="1.3" fill="none" marker-end="url(#m-inner)" marker-start="url(#m-inner-rev)"/>
+      <text x="630" y="321" font-family="'Inter',sans-serif" font-size="9" fill="#888">importance</text>
+      <!-- 内部交互：Store ↔ Evaluator（双向） -->
+      <path d="M 775 415 L 775 463" stroke="#555" stroke-width="1.3" fill="none" marker-end="url(#m-inner)" marker-start="url(#m-inner-rev)"/>
+      <text x="783" y="442" font-family="'Inter',sans-serif" font-size="9" fill="#888">过期/降权</text>
+
+      <!-- ===== 闭环反馈（蓝色虚线，User 底部 → 绕底部 → Adapter） ===== -->
+      <path d="M 1035 470 L 1035 615 L 185 615 L 185 265" stroke="#4a7ab8" stroke-width="1.8" fill="none" stroke-dasharray="6,4" marker-end="url(#m-loop)" stroke-linecap="round"/>
+      <text x="610" y="609" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#4a7ab8" font-style="italic">The answer, as an event — 下一轮对话 / 用户反馈作为新的输入重新进入记忆系统</text>
+
+      <!-- ===== 左列节点 ===== -->
+      <rect x="75" y="105" width="220" height="60" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="185" y="130" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">IdleScheduler</text>
+      <text x="185" y="148" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">空闲触发 · 用户回来暂停</text>
+
+      <rect x="75" y="198" width="220" height="64" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="185" y="223" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Chat Log Adapter</text>
+      <text x="185" y="241" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">读取 JSONL · per-session cursor</text>
+
+      <!-- ===== 中列主链路 ===== -->
+      <rect x="430" y="200" width="200" height="64" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="530" y="225" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Redactor</text>
+      <text x="530" y="243" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">双层脱敏 · 输入层 + 输出层兜底</text>
+
+      <rect x="430" y="293" width="200" height="65" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="530" y="318" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Extractor</text>
+      <text x="530" y="336" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">LLM 抽取 · schema 校验 · 分批 yield</text>
+
+      <rect x="430" y="386" width="200" height="65" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="530" y="411" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Deduper / Conflict</text>
+      <text x="530" y="429" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">Jaccard 去重 · 冲突标 pending</text>
+
+      <rect x="430" y="481" width="200" height="62" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="530" y="506" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Memory Writer</text>
+      <text x="530" y="524" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">写 index.json · render memory.md</text>
+
+      <!-- ===== 中列附属节点 ===== -->
+      <rect x="698" y="293" width="155" height="65" rx="10" fill="#ffffff" stroke="#dadada" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="775" y="318" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Scorer</text>
+      <text x="775" y="336" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10" fill="#999">type→importance + 纠错信号</text>
+
+      <rect x="698" y="348" width="155" height="67" rx="10" fill="#ffffff" stroke="#c4c4c4" stroke-width="1.2" filter="url(#card-shadow)"/>
+      <text x="775" y="372" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Memory Store</text>
+      <text x="775" y="389" text-anchor="middle" font-family="'Inter',sans-serif" font-size="9.5" fill="#999">index.json (真相源)</text>
+      <text x="775" y="403" text-anchor="middle" font-family="'Inter',sans-serif" font-size="9.5" fill="#999">memory.md · git</text>
+
+      <rect x="698" y="463" width="155" height="50" rx="10" fill="#ffffff" stroke="#dadada" stroke-width="1" stroke-dasharray="3,2" filter="url(#card-shadow)"/>
+      <text x="775" y="484" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Evaluator</text>
+      <text x="775" y="501" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10" fill="#999">过期 · 降权</text>
+
+      <!-- ===== 右列节点 ===== -->
+      <rect x="933" y="200" width="205" height="65" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="1035" y="225" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Retriever</text>
+      <text x="1035" y="243" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">importance + type 过滤 top-k</text>
+
+      <rect x="933" y="298" width="205" height="65" rx="10" fill="#ffffff" stroke="#e0e0e0" stroke-width="1" filter="url(#card-shadow)"/>
+      <text x="1035" y="323" text-anchor="middle" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">Injector</text>
+      <text x="1035" y="341" text-anchor="middle" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">注入 prompt 上下文</text>
+
+      <!-- The User（终点） -->
+      <rect x="933" y="398" width="205" height="72" rx="10" fill="#ffffff" stroke="#c4c4c4" stroke-width="1.2" filter="url(#card-shadow)"/>
+      <circle cx="970" cy="434" r="15" fill="#eef3f8" stroke="#4a7ab8" stroke-width="1.5"/>
+      <text x="970" y="440" text-anchor="middle" font-family="'Inter',sans-serif" font-size="15" fill="#4a7ab8">↻</text>
+      <text x="998" y="428" font-family="'Inter',sans-serif" font-size="13" font-weight="600" fill="#222">The User</text>
+      <text x="998" y="446" font-family="'Inter',sans-serif" font-size="10.5" fill="#999">下一轮对话</text>
+    </svg>
+
+    <div class="legend">
+      <div class="legend-item"><div class="legend-line" style="border-top:2.5px solid #e8753a"></div>主数据流</div>
+      <div class="legend-item"><div class="legend-line" style="border-top:1.3px solid #555"></div>内部交互（双向）</div>
+      <div class="legend-item"><div class="legend-line" style="border-top:1.8px dashed #4a7ab8"></div>反馈闭环</div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var btn = document.getElementById('dl-btn');
+  btn.addEventListener('click', function () {
+    btn.disabled = true;
+    btn.textContent = '生成中…';
+    var svg = document.querySelector('svg');
+    var card = document.querySelector('.diagram-card');
+    var box = card.getBoundingClientRect();
+    var scale = 2;
+    var w = Math.ceil(box.width * scale);
+    var h = Math.ceil(box.height * scale);
+
+    var svgClone = svg.cloneNode(true);
+    svgClone.setAttribute('width', box.width);
+    svgClone.setAttribute('height', box.height);
+    svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    var svgStr = new XMLSerializer().serializeToString(svgClone);
+
+    var bg = getComputedStyle(card).backgroundColor;
+
+    var img = new Image();
+    var blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+    var url = URL.createObjectURL(blob);
+
+    img.onload = function () {
+      var canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+
+      canvas.toBlob(function (pngBlob) {
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(pngBlob);
+        a.download = 'dreaming-memory-architecture.png';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(a.href);
+        btn.disabled = false;
+        btn.textContent = '⬇ 下载 PNG';
+      }, 'image/png');
+    };
+    img.onerror = function () {
+      URL.revokeObjectURL(url);
+      btn.disabled = false;
+      btn.textContent = '⬇ 下载 PNG';
+      alert('截图失败，请重试');
+    };
+    img.src = url;
+  });
+})();
+</script>
+</body>
+</html>

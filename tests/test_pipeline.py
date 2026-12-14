@@ -123,6 +123,8 @@ def test_pipeline_redacts_input(tmp_path):
 
     用 MockLLMClient 记录收到的 prompt，验证密钥被替换。
     """
+    from core.llm_client import LLMResponse
+
     msgs = [_msg("s1", "m1", 1, "user", "密码 password=hunter2please 很重要")]
     adapter = FakeAdapter({"s1": msgs})
 
@@ -131,9 +133,9 @@ def test_pipeline_redacts_input(tmp_path):
             super().__init__("[]")
             self.received_prompt = ""
 
-        def complete(self, prompt: str) -> str:
+        def complete(self, prompt: str) -> LLMResponse:
             self.received_prompt = prompt
-            return "[]"
+            return LLMResponse(text="[]", usage={})
 
     capture = PromptCapture()
     ext = Extractor(capture)

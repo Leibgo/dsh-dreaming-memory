@@ -43,6 +43,14 @@ extraction:
   max_items_per_run: 50
   batch_size: 30          # 每批消息数，超过则分批调模型
 
+# 运行安全：预算熔断
+# run 过程中实时累计 token 消耗和请求次数，任一阈值触发即中断，不推进 cursor。
+budget:
+  budget_limit:              # 单次 run 费用上限（货币，如 1.0=1 美元）。空=不限
+  max_requests_per_run:      # 单次 run LLM 请求次数上限。空=不限
+  input_price_per_1m: 0.0    # 输入 token 单价 / 1M（用于费用统计）
+  output_price_per_1m: 0.0   # 输出 token 单价 / 1M
+
 deduper:
   dedup_similarity_threshold: 0.75
   conflict_similarity_threshold: 0.85

@@ -123,15 +123,18 @@ def test_extract_source_refs_have_session_id():
 
 def test_extract_batch_chunking():
     """消息数超过 batch_size 时分批调模型。"""
-    call_count = [0]
+    from core.llm_client import LLMResponse
 
     class CountingMock:
         def __init__(self):
             self.calls = 0
 
-        def complete(self, prompt: str) -> str:
+        def complete(self, prompt: str) -> LLMResponse:
             self.calls += 1
-            return '[{"type":"fact","content":"x","confidence":0.5}]'
+            return LLMResponse(
+                text='[{"type":"fact","content":"x","confidence":0.5}]',
+                usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            )
 
     mock = CountingMock()
     ext = Extractor(mock, batch_size=5)

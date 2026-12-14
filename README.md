@@ -45,8 +45,17 @@ Chat Log Adapter
 - **M2** ✅：脱敏（双层）+ schema 抽取（接 OpenAI 兼容 API）+ 写 `index.json` + 渲染 `memory.md`。
 - **M3** ✅：打分、去重、冲突标记、过期降权（代码骨架 + 测试）。
 - **M4** ✅：检索注入 + 评测脚本（代码骨架 + 测试）。
-- **M5**：空闲调度 + git 回滚 + 文档。
+- **M5**：空闲调度 + git 回滚 + 文档（运行安全部分已完成）。
 - **M6**：开源适配器协议，允许接其他 harness。
+
+## 运行安全与可观测
+
+pipeline 默认会跑到底。以下四项让它在用户喊停、超预算或需要事后复盘时能停下来、查得到：
+
+1. **中断按钮**：UI 提供「停止」。点击后写中断信号文件再 kill 进程，pipeline 在批次边界检查信号，已写入的批次保留，未处理的不推进 cursor。kill 没生效时信号文件兜底。
+2. **审计日志**：每次 run 记录时间、session 数、消息数、批次数、LLM 调用次数、token 数、费用、耗时、是否成功和中断原因，追加到 `store/audit.jsonl`。UI 提供按时间/状态过滤的查询入口。
+3. **费用统计**：从 LLM 响应的 usage 字段累计 input/output token，按配置的单价算费用，单次 run 和累计都展示。单价在 config 的 `budget` 段配置（per 1M token）。
+4. **熔断机制**：配置费用上限 `budget_limit` 和请求次数上限 `max_requests_per_run`，run 过程中每批累计，阈值触发即中断当前 run，不推进 cursor，下次可续跑。
 
 ## 快速开始
 
@@ -55,7 +64,6 @@ Chat Log Adapter
 pip install pyyaml zstandard
 
 # 2. 配置
-cd dsh-plugin
 cp config.example.yaml config.yaml
 # 编辑 config.yaml，设 model.provider / base_url / name / api_key_env
 
@@ -121,7 +129,7 @@ API key 从环境变量读（`api_key_env` 配置项指定变量名），不硬�
 - 事件结构：`{"type": ..., "seq": <int>, "time": <ms epoch>, "data": {...}}`
 - 消息事件 type：`user/message`、`assistant/message`、`developer/message`、`tool/call`、`tool/result`
 - `seq` 是全局递增序列号，用作 per-session cursor
-- cursor 持久化到 `~/.dsh/dreaming-cursors.json`
+- cursor 持久化到 `store/dreaming-cursors.json`
 
 ## 验收标准
 

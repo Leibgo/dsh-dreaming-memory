@@ -17,6 +17,9 @@ from core.extractor import Extractor, MockLLMClient
 from core.llm_client import LLMConfig, OpenAICompatibleClient
 from core.pipeline import DreamingPipeline
 from core.writer import MemoryWriter
+from core.interrupt import InterruptSignal
+from core.budget import BudgetConfig, BudgetTracker
+from core.audit import AuditLogger
 
 
 @dataclass
@@ -30,6 +33,7 @@ class Config:
     deduper: dict = field(default_factory=dict)
     scheduler: dict = field(default_factory=dict)
     injection: dict = field(default_factory=dict)
+    budget: dict = field(default_factory=dict)
 
     @classmethod
     def from_yaml(cls, path: str) -> "Config":
@@ -92,15 +96,35 @@ def build_extractor(config: Config) -> Extractor:
 
 
 def build_pipeline(config: Config) -> DreamingPipeline:
-    """从配置构建完整 pipeline。"""
+    """从配置构建完整 pipeline。
+
+    注入运行安全组件：
+    - InterruptSignal：<store_path>/.interrupt 文件信号
+    - BudgetTracker：从 budget 配置构建，费用 + 请求次数上限
+    - AuditLogger：<store_path>/audit.jsonl
+    """
     adapter = build_adapter(config)
     extractor = build_extractor(config)
     writer = MemoryWriter(config.store_path)
+
+    # 中断信号文件放 store 目录下
+    interrupt = InterruptSignal(f"{config.store_path}/.interrupt")
+
+    # 预算熔断
+    budget_cfg = BudgetConfig.from_dict(config.budget)
+    budget = BudgetTracker(budget_cfg)
+
+    # 审计日志
+    audit = AuditLogger(config.store_path)
+
     return DreamingPipeline(
         adapter=adapter,
         extractor=extractor,
         writer=writer,
         redaction_patterns=config.redaction.get("patterns"),
+        interrupt=interrupt,
+        budget=budget,
+        audit=audit,
     )
 
 

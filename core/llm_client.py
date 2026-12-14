@@ -39,6 +39,21 @@ class LLMConfig:
     base_backoff: float = 2.0     # 退避基数（秒），指数增长
 
 
+@dataclass
+class LLMResponse:
+    """LLM 调用结果：文本 + token usage。
+
+    usage 是 OpenAI 兼容格式：{"prompt_tokens": N, "completion_tokens": M, "total_tokens": T}
+    离线 mock 或异常时 usage 可能为空 dict。
+    """
+
+    text: str
+    usage: dict = field(default_factory=dict)
+
+    def __str__(self) -> str:
+        return self.text
+
+
 class OpenAICompatibleClient:
     """OpenAI 兼容 Chat Completions 客户端。
 
@@ -50,8 +65,8 @@ class OpenAICompatibleClient:
         self.config = config
         self._endpoint = f"{config.base_url.rstrip('/')}/chat/completions"
 
-    def complete(self, prompt: str) -> str:
-        """同步调用 chat completions，返回模型输出的文本。
+    def complete(self, prompt: str) -> LLMResponse:
+        """同步调用 chat completions，返回 LLMResponse(text, usage)。
 
         用 system prompt 强制 JSON 输出。如果模型返回的不是合法 JSON，
         extractor 的 _parse 会容错处理。
@@ -95,7 +110,9 @@ class OpenAICompatibleClient:
             try:
                 with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    return data["choices"][0]["message"]["content"]
+                    text = data["choices"][0]["message"]["content"]
+                    usage = data.get("usage") or {}
+                    return LLMResponse(text=text, usage=usage)
             except urllib.error.HTTPError as e:
                 err_body = e.read().decode("utf-8", errors="replace")
                 retryable = e.code == 429 or 500 <= e.code < 600
@@ -141,10 +158,14 @@ class OpenAICompatibleClient:
         # 理论上不会走到这里，兜底
         raise RuntimeError(f"LLM API exhausted retries: {last_err}")
 
-    def complete_json(self, prompt: str) -> list | dict | None:
-        """调用模型并尝试解析返回为 JSON。解析失败返回 None。"""
-        raw = self.complete(prompt)
-        return _try_parse_json(raw)
+    def complete_json(self, prompt: str) -> tuple[list | dict | None, dict]:
+        """调用模型并尝试解析返回为 JSON。返回 (parsed, usage)。
+
+        解析失败 parsed 返回 None，usage 仍带 token 计数。
+        """
+        resp = self.complete(prompt)
+        parsed = _try_parse_json(resp.text)
+        return parsed, resp.usage
 
 
 def _try_parse_json(raw: str) -> list | dict | None:

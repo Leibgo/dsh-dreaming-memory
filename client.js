@@ -23,24 +23,93 @@ window.__ModuleLoader__.load({
           desc: '从 DSH 会话日志离线抽取长期记忆，点下面按钮触发一轮整理。',
           run: '立即运行',
           running: '运行中…',
+          stop: '停止',
+          stopping: '停止中…',
+          stopped: '已中断',
           done: '✓ 完成',
           failed: '✗ 失败',
           resultTitle: '运行结果',
           errorTitle: '错误',
           depHintTitle: '缺少 Python 依赖',
           depHintBody: 'Pipeline 需要 pyyaml 和 zstandard。在插件目录（run_from_config.py 所在目录）执行：',
+          // 运行安全
+          safetyTitle: '运行安全',
+          safetyDesc: '预算熔断和请求次数上限，run 过程中实时累计，超阈值自动中断，不推进 cursor。',
+          budgetLimit: '费用上限',
+          maxRequests: '请求次数上限',
+          inputPrice: '输入单价 / 1M token',
+          outputPrice: '输出单价 / 1M token',
+          budgetHint: '留空表示不限。单价用于费用统计，货币单位自定（如美元）。',
+          // 审计日志
+          auditTitle: '审计日志',
+          auditDesc: '每次 run 记录一条，持久化到 store/audit.jsonl。',
+          auditRefresh: '刷新',
+          auditFilterAll: '全部',
+          auditFilterSuccess: '成功',
+          auditFilterFailed: '失败',
+          auditFilterAborted: '中断',
+          auditEmpty: '暂无审计记录',
+          // 费用统计
+          costTitle: '费用统计',
+          costDesc: '从审计日志累计 token 消耗和费用。',
+          costRefresh: '刷新',
+          costTotal: '累计',
+          costAvg: '平均',
+          costRuns: '运行次数',
+          costTokens: 'Token 总量',
+          costCalls: 'LLM 调用次数',
+          costEmpty: '暂无费用数据',
+          // Tab 标签
+          tabLLM: 'LLM 配置',
+          tabRun: '运行',
+          tabSafety: '运行安全',
+          tabAudit: '审计日志',
+          tabCost: '费用统计',
         }
       : {
           title: 'Dreaming memory',
           desc: 'Offline memory extraction from DSH session logs. Trigger a run below.',
           run: 'Run now',
           running: 'Running…',
+          stop: 'Stop',
+          stopping: 'Stopping…',
+          stopped: 'Interrupted',
           done: '✓ done',
           failed: '✗ failed',
           resultTitle: 'Result',
           errorTitle: 'Error',
           depHintTitle: 'Missing Python dependency',
           depHintBody: 'Pipeline needs pyyaml and zstandard. Run this in the plugin directory (where run_from_config.py lives):',
+          safetyTitle: 'Run Safety',
+          safetyDesc: 'Budget limit and max requests per run. Tripped mid-run aborts without advancing cursor.',
+          budgetLimit: 'Budget Limit',
+          maxRequests: 'Max Requests / Run',
+          inputPrice: 'Input Price / 1M tokens',
+          outputPrice: 'Output Price / 1M tokens',
+          budgetHint: 'Empty = unlimited. Prices used for cost stats.',
+          auditTitle: 'Audit Log',
+          auditDesc: 'One record per run, persisted to store/audit.jsonl.',
+          auditRefresh: 'Refresh',
+          auditFilterAll: 'All',
+          auditFilterSuccess: 'Success',
+          auditFilterFailed: 'Failed',
+          auditFilterAborted: 'Aborted',
+          auditEmpty: 'No audit records',
+          costTitle: 'Cost Stats',
+          costDesc: 'Cumulative token usage and cost from audit log.',
+          costRefresh: 'Refresh',
+          costTotal: 'Total',
+          costAvg: 'Average',
+          costRuns: 'Runs',
+          costTokens: 'Total Tokens',
+          costCalls: 'LLM Calls',
+          costEmpty: 'No cost data',
+          // Tab labels
+          tabLLM: 'LLM Config',
+          tabRun: 'Run',
+          tabSafety: 'Safety',
+          tabAudit: 'Audit Log',
+          tabCost: 'Cost Stats',
         };
 
     // --- 侧边栏图标组件 ---
@@ -92,6 +161,14 @@ window.__ModuleLoader__.load({
         hint: ZH ? 'index.json 与 memory.md 的落盘目录' : 'where index.json / memory.md are written' },
     ];
 
+    // 运行安全（预算熔断）字段，单独一组渲染
+    const SAFETY_FIELDS = [
+      { key: 'budget_limit', label: ZH ? '费用上限' : 'Budget Limit', type: 'text', placeholder: ZH ? '如 1.0（留空=不限）' : 'e.g. 1.0 (empty=unlimited)' },
+      { key: 'max_requests_per_run', label: ZH ? '请求次数上限' : 'Max Requests / Run', type: 'text', placeholder: ZH ? '如 100（留空=不限）' : 'e.g. 100 (empty=unlimited)' },
+      { key: 'input_price_per_1m', label: ZH ? '输入单价 / 1M' : 'Input Price / 1M', type: 'number', placeholder: '0.0' },
+      { key: 'output_price_per_1m', label: ZH ? '输出单价 / 1M' : 'Output Price / 1M', type: 'number', placeholder: '0.0' },
+    ];
+
     // --- 配置面板 ---
     function ConfigPanel() {
       // 安全解析 fetch 响应：非 JSON（如 404 "not found"）返回 { ok:false, error }
@@ -113,6 +190,14 @@ window.__ModuleLoader__.load({
       const [storeMsg, setStoreMsg] = React.useState(null); // 选/打开文件夹的反馈 { ok, text }
       const [showPathInput, setShowPathInput] = React.useState(false); // 自定义路径输入框展开
       const [pathInput, setPathInput] = React.useState(''); // 输入中的路径值
+      const [stopping, setStopping] = React.useState(false); // 停止中
+      const [stopMsg, setStopMsg] = React.useState(null); // 停止反馈 { ok, text }
+      const [auditRecords, setAuditRecords] = React.useState(null); // 审计日志记录列表
+      const [auditFilter, setAuditFilter] = React.useState('all'); // all/success/failed/aborted
+      const [auditLoading, setAuditLoading] = React.useState(false);
+      const [costStats, setCostStats] = React.useState(null); // 费用统计
+      const [costLoading, setCostLoading] = React.useState(false);
+      const [activeTab, setActiveTab] = React.useState('run'); // 当前激活的 Tab：run / llm / safety / audit / cost
 
       // 加载配置
       React.useEffect(() => {
@@ -159,6 +244,7 @@ window.__ModuleLoader__.load({
         setRunning(true);
         setError(null);
         setResult(null);
+        setStopMsg(null);
         try {
           const resp = await fetch('/api/dreaming-run', { method: 'POST' });
           const res = await safeJson(resp);
@@ -178,12 +264,78 @@ window.__ModuleLoader__.load({
         }
       }
 
+      async function stopRun() {
+        setStopping(true);
+        setStopMsg(null);
+        try {
+          const resp = await fetch('/api/dreaming-stop', { method: 'POST' });
+          const res = await safeJson(resp);
+          if (res.ok) {
+            setStopMsg({ ok: true, text: ZH ? '中断信号已发送' : 'Stop signal sent' });
+          } else {
+            setStopMsg({ ok: false, text: res.error || 'stop failed' });
+          }
+        } catch (e) {
+          setStopMsg({ ok: false, text: e.message || String(e) });
+        } finally {
+          setStopping(false);
+        }
+      }
+
+      async function loadAudit(filter) {
+        const f = filter || auditFilter;
+        setAuditFilter(f);
+        setAuditLoading(true);
+        try {
+          const qs = f !== 'all' ? `?status=${f}` : '';
+          const resp = await fetch('/api/dreaming-audit' + qs);
+          const res = await safeJson(resp);
+          if (res.ok) {
+            setAuditRecords(res.records || []);
+          } else {
+            setAuditRecords([]);
+          }
+        } catch {
+          setAuditRecords([]);
+        } finally {
+          setAuditLoading(false);
+        }
+      }
+
+      async function loadCost() {
+        setCostLoading(true);
+        try {
+          const resp = await fetch('/api/dreaming-cost?limit=50');
+          const res = await safeJson(resp);
+          if (res.ok) {
+            setCostStats(res);
+          } else {
+            setCostStats(null);
+          }
+        } catch {
+          setCostStats(null);
+        } finally {
+          setCostLoading(false);
+        }
+      }
+
       const cardStyle = {
         border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
         borderRadius: '8px',
         background: 'var(--dsw-alias-settings-card-fill)',
         padding: '24px',
         boxShadow: '0 4px 12px rgba(0,0,0,0.05)',
+      };
+
+      // 费用统计卡片里每个指标小格的样式
+      const costStatBoxStyle = {
+        padding: '12px',
+        borderRadius: '6px',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        border: '0.5px solid var(--dsw-alias-border-l4)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '4px',
       };
 
       // 输入框样式：抄 plugin-manager installField
@@ -476,8 +628,658 @@ window.__ModuleLoader__.load({
         ]);
       }
 
-      // 外层：撑满宿主主区域，承担上下留白与纵向滚动；
-      // 内层 section 限宽并水平居中。与其它插件主面板的留白习惯一致。
+      // ===== Tab 容器组件 =====
+      // 横向 Tab 栏 + 下方内容区。Tab 宽度不足时横向滚动。
+      // 所有 state 在 ConfigPanel 层持有，各 Tab 内容通过 render 函数访问，
+      // 切换 Tab 只改 activeTab 值，不 unmount 子组件树，状态不丢失。
+      const TABS = [
+        { id: 'run', label: t.tabRun },
+        { id: 'llm', label: t.tabLLM },
+        { id: 'safety', label: t.tabSafety },
+        { id: 'audit', label: t.tabAudit },
+        { id: 'cost', label: t.tabCost },
+      ];
+
+      function TabBar() {
+        return h('div', {
+          key: 'tab-bar',
+          role: 'tablist',
+          style: {
+            display: 'flex',
+            gap: '0',
+            borderBottom: '0.5px solid var(--dsw-alias-border-l4)',
+            overflowX: 'auto',
+            overflowY: 'hidden',
+            flexShrink: 0,
+            // 隐藏滚动条但保留滚动能力（WebKit + Firefox）
+            scrollbarWidth: 'thin',
+            msOverflowStyle: 'none',
+            WebkitOverflowScrolling: 'touch',
+          },
+        }, TABS.map(tab => {
+          const active = activeTab === tab.id;
+          return h('button', {
+            key: 'tab-' + tab.id,
+            role: 'tab',
+            'aria-selected': active,
+            type: 'button',
+            onClick: () => setActiveTab(tab.id),
+            style: {
+              flexShrink: 0,
+              height: '36px',
+              padding: '0 16px',
+              border: 'none',
+              borderBottom: active
+                ? '2px solid var(--dsw-alias-state-business-primary)'
+                : '2px solid transparent',
+              background: 'transparent',
+              color: active
+                ? 'var(--dsw-alias-state-business-primary)'
+                : 'var(--dsw-alias-label-secondary)',
+              fontSize: '13px',
+              fontWeight: active ? 600 : 400,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+              transition: 'color 0.15s ease, border-color 0.15s ease',
+              fontFamily: 'var(--dsw-font-family)',
+            },
+            onMouseEnter(e) {
+              if (!active) {
+                e.currentTarget.style.color = 'var(--dsw-alias-label-primary)';
+              }
+            },
+            onMouseLeave(e) {
+              if (!active) {
+                e.currentTarget.style.color = 'var(--dsw-alias-label-secondary)';
+              }
+            },
+          }, tab.label);
+        }));
+      }
+
+      // ===== Tab 内容渲染函数 =====
+      // 每个函数返回对应 Tab 的完整内容（h() 调用）。
+      // 作为 ConfigPanel 的闭包，直接访问外层 state 和辅助函数。
+
+      function renderRunTab() {
+        return h(React.Fragment, { key: 'run-tab' }, [
+          // 运行卡片
+          h('div', { key: 'run-card', style: cardStyle }, [
+            h('div', {
+              key: 'run-title',
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                marginBottom: '12px' },
+            }, [
+              h('span', {
+                key: 'title-text',
+                style: { fontSize: '14px', fontWeight: 500,
+                  color: 'var(--dsw-alias-label-primary)' },
+              }, ZH ? '运行' : 'Run'),
+              h('div', {
+                key: 'title-actions',
+                style: { display: 'flex', gap: '8px' },
+              }, [
+                h('button', {
+                  key: 'pick-store',
+                  type: 'button',
+                  title: ZH ? '更换存储路径' : 'Change store path',
+                  disabled: picking,
+                  onClick: pickFolder,
+                  style: { ...ghostBtnStyle, opacity: picking ? 0.5 : 1 },
+                  onMouseEnter(e) { if (!picking) ghostBtnHover(e, true); },
+                  onMouseLeave(e) { if (!picking) ghostBtnHover(e, false); },
+                }, [
+                  icon('M3 7 C3 6 4 5 5 5 L9 5 C10 5 10.5 5.5 11 6 L12 7 L19 7 C20 7 21 8 21 9 L21 17 C21 18 20 19 19 19 L5 19 C4 19 3 18 3 17 Z'),
+                  h('span', { key: 'label' }, ZH ? '更换存储路径' : 'Change path'),
+                ]),
+                h('button', {
+                  key: 'open-store',
+                  type: 'button',
+                  title: ZH ? '打开记忆文件夹' : 'Open memory folder',
+                  onClick: openStore,
+                  style: ghostBtnStyle,
+                  onMouseEnter(e) { ghostBtnHover(e, true); },
+                  onMouseLeave(e) { ghostBtnHover(e, false); },
+                }, [
+                  icon('M4 11 L8 11 M4 14 L10 14 M4 17 L12 17', { paths: ['M3 7 C3 6 4 5 5 5 L9 5 C10 5 10.5 5.5 11 6 L12 7 L19 7 C20 7 21 8 21 9 L21 17 C21 18 20 19 19 19 L5 19 C4 19 3 18 3 17 Z', 'M9 11 L13 11 M9 14 L15 14 M9 17 L12 17'] }),
+                  h('span', { key: 'label' }, ZH ? '打开文件夹' : 'Open folder'),
+                ]),
+              ]),
+            ]),
+
+            renderStorePathField(),
+
+            h('div', {
+              key: 'actions',
+              style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '8px' },
+            }, [
+              h('button', {
+                key: 'save-path',
+                onClick: saveConfig,
+                disabled: saving,
+                style: {
+                  ...btnBase,
+                  background: saving
+                    ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
+                    : '#2b2b2b',
+                  color: '#fff',
+                  cursor: saving ? 'default' : 'pointer',
+                },
+                onMouseEnter(e) { if (!saving) primaryBtnHover(e, true); },
+                onMouseLeave(e) { if (!saving) primaryBtnHover(e, false); },
+              }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存路径' : 'Save')),
+
+              h('button', {
+                key: 'run',
+                onClick: runNow,
+                disabled: running,
+                style: {
+                  ...btnBase,
+                  background: running
+                    ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
+                    : '#2b2b2b',
+                  color: '#fff',
+                  cursor: running ? 'default' : 'pointer',
+                },
+                onMouseEnter(e) { if (!running) primaryBtnHover(e, true); },
+                onMouseLeave(e) { if (!running) primaryBtnHover(e, false); },
+              }, running ? t.running : t.run),
+
+              h('button', {
+                key: 'stop',
+                onClick: stopRun,
+                disabled: !running || stopping,
+                style: {
+                  ...btnBase,
+                  height: '32px',
+                  background: stopping
+                    ? 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 40%, transparent)'
+                    : 'transparent',
+                  color: 'var(--dsw-alias-state-error-primary)',
+                  border: '0.5px solid var(--dsw-alias-state-error-primary)',
+                  cursor: (!running || stopping) ? 'default' : 'pointer',
+                  opacity: (!running || stopping && !stopping) ? 0.4 : 1,
+                },
+                onMouseEnter(e) {
+                  if (running && !stopping) {
+                    e.currentTarget.style.background = 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent)';
+                  }
+                },
+                onMouseLeave(e) {
+                  if (running && !stopping) {
+                    e.currentTarget.style.background = 'transparent';
+                  }
+                },
+              }, stopping ? t.stopping : t.stop),
+
+              stopMsg && h('span', {
+                key: 'stop-status',
+                style: { fontSize: '13px',
+                  color: stopMsg.ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)' },
+              }, stopMsg.text),
+
+              saveMsg && h('span', {
+                key: 'save-status',
+                style: { fontSize: '13px',
+                  color: saveMsg.ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)' },
+              }, saveMsg.text),
+
+              result && h('span', {
+                key: 'status',
+                style: {
+                  fontSize: '13px',
+                  color: result.ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)',
+                },
+              }, result.ok ? t.done : t.failed),
+            ]),
+          ]),
+
+          // 结果卡片
+          result && result.result && h('div', {
+            key: 'result',
+            style: { ...cardStyle, fontFamily: 'var(--ds-font-family-code)' },
+          }, [
+            h('div', {
+              key: 'result-label',
+              style: { fontSize: '12px', marginBottom: '8px',
+                color: 'var(--dsw-alias-label-tertiary)' },
+            }, t.resultTitle),
+            h('pre', {
+              key: 'result-pre',
+              style: {
+                margin: '0', fontSize: '12px', lineHeight: '18px',
+                color: 'var(--dsw-alias-label-secondary)',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              },
+            }, formatResult(result.result)),
+          ]),
+
+          result && !result.result && h('div', {
+            key: 'result-raw',
+            style: { ...cardStyle, fontFamily: 'var(--ds-font-family-code)' },
+          }, [
+            h('div', {
+              key: 'raw-label',
+              style: { fontSize: '12px', marginBottom: '8px',
+                color: 'var(--dsw-alias-label-tertiary)' },
+            }, t.resultTitle),
+            h('pre', {
+              key: 'raw-pre',
+              style: {
+                margin: '0', fontSize: '12px', lineHeight: '18px',
+                color: 'var(--dsw-alias-label-secondary)',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              },
+            }, JSON.stringify(result, null, 2)),
+          ]),
+
+          // 依赖缺失提示
+          result && !result.ok && /No module named/.test(result.stderr || '') && h('div', {
+            key: 'dep-hint',
+            style: {
+              ...cardStyle,
+              background: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 8%, var(--dsw-alias-settings-card-fill))',
+              borderColor: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 30%, transparent)',
+            },
+          }, [
+            h('div', {
+              key: 'dep-hint-title',
+              style: { fontSize: '13px', fontWeight: 600, marginBottom: '8px',
+                color: 'var(--dsw-alias-label-primary)' },
+            }, t.depHintTitle),
+            h('div', {
+              key: 'dep-hint-body',
+              style: { fontSize: '13px', lineHeight: '18px', marginBottom: '10px',
+                color: 'var(--dsw-alias-label-secondary)' },
+            }, t.depHintBody),
+            h('pre', {
+              key: 'dep-hint-cmd',
+              style: {
+                margin: '0', fontSize: '12px', lineHeight: '18px',
+                padding: '10px', borderRadius: '6px',
+                background: 'var(--dsw-alias-bg-layer-3)',
+                color: 'var(--dsw-alias-label-primary)',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+              },
+            }, ZH
+              ? 'cd <插件目录>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <插件目录>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'
+              : 'cd <plugin dir>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <plugin dir>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'),
+          ]),
+
+          // 错误
+          error && h('div', {
+            key: 'error',
+            style: {
+              ...cardStyle,
+              background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-settings-card-fill))',
+              borderColor: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent)',
+            },
+          }, [
+            h('div', {
+              key: 'error-label',
+              style: { fontSize: '12px', marginBottom: '4px',
+                color: 'var(--dsw-alias-state-error-primary)' },
+            }, t.errorTitle),
+            h('div', {
+              key: 'error-msg',
+              style: { fontSize: '13px', lineHeight: '18px',
+                color: 'var(--dsw-alias-label-primary)' },
+            }, error),
+          ]),
+        ]);
+      }
+
+      function renderLLMConfigTab() {
+        return h(React.Fragment, { key: 'llm-tab' }, [
+          h('div', { key: 'config-card', style: cardStyle }, [
+            h('div', {
+              key: 'config-title',
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                marginBottom: '16px' },
+            }, [
+              h('span', {
+                key: 'title-text',
+                style: { fontSize: '14px', fontWeight: 500,
+                  color: 'var(--dsw-alias-label-primary)' },
+              }, ZH ? 'LLM 配置' : 'LLM Configuration'),
+              h('div', {
+                key: 'config-actions',
+                style: { display: 'flex', gap: '8px' },
+              }, [
+                h('button', {
+                  key: 'set-config-path',
+                  type: 'button',
+                  onClick: setConfigPath,
+                  style: ghostBtnStyle,
+                  onMouseEnter(e) { ghostBtnHover(e, true); },
+                  onMouseLeave(e) { ghostBtnHover(e, false); },
+                }, [
+                  icon('M4 6 L8 6 M4 10 L12 10 M4 14 L9 14 M14 4 L20 4 L20 20 L14 20 Z M16 8 L18 8 M16 12 L18 12'),
+                  h('span', { key: 'label' }, ZH ? '自定义文件路径' : 'Set file path'),
+                ]),
+                h('button', {
+                  key: 'open-config',
+                  type: 'button',
+                  onClick: openConfigFile,
+                  style: ghostBtnStyle,
+                  onMouseEnter(e) { ghostBtnHover(e, true); },
+                  onMouseLeave(e) { ghostBtnHover(e, false); },
+                }, [
+                  icon('M9 5 L16 5 L16 12 M13 9 L9 5 M9 5 L9 12 M4 11 L8 11 M4 14 L10 14 M4 17 L12 17'),
+                  h('span', { key: 'label' }, ZH ? '打开配置文件' : 'Open config'),
+                ]),
+              ]),
+            ]),
+
+            showPathInput && h('div', {
+              key: 'path-input-row',
+              style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px' },
+            }, [
+              h('input', {
+                key: 'path-input',
+                type: 'text',
+                value: pathInput,
+                placeholder: ZH ? '留空则用插件目录的 config.example.yaml' : 'default: plugin dir / config.example.yaml',
+                style: { ...inputStyle, flex: '1 1 auto' },
+                onChange(e) { setPathInput(e.target.value); },
+                onKeyDown(e) { if (e.key === 'Enter') confirmConfigPath(); if (e.key === 'Escape') setShowPathInput(false); },
+                onFocus(e) {
+                  e.currentTarget.style.borderColor = 'var(--dsw-alias-state-business-primary)';
+                  e.currentTarget.style.boxShadow = 'inset 0 0 0 0.5px var(--dsw-alias-state-business-primary)';
+                },
+                onBlur(e) {
+                  e.currentTarget.style.borderColor = 'var(--dsw-alias-border-l4)';
+                  e.currentTarget.style.boxShadow = 'none';
+                },
+              }),
+              h('button', {
+                key: 'confirm',
+                type: 'button',
+                onClick: confirmConfigPath,
+                style: { ...ghostBtnStyle, flex: 'none' },
+                onMouseEnter(e) { ghostBtnHover(e, true); },
+                onMouseLeave(e) { ghostBtnHover(e, false); },
+              }, ZH ? '确认' : 'OK'),
+              h('button', {
+                key: 'cancel',
+                type: 'button',
+                onClick: () => setShowPathInput(false),
+                style: { ...ghostBtnStyle, flex: 'none' },
+                onMouseEnter(e) { ghostBtnHover(e, true); },
+                onMouseLeave(e) { ghostBtnHover(e, false); },
+              }, ZH ? '取消' : 'Cancel'),
+            ]),
+
+            h('div', {
+              key: 'field-grid',
+              style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' },
+            }, FIELDS.filter(f => f.key !== 'store_path').map(renderField)),
+
+            h('div', {
+              key: 'save-row',
+              style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '16px' },
+            }, [
+              h('button', {
+                key: 'save',
+                onClick: saveConfig,
+                disabled: saving,
+                style: {
+                  ...btnBase,
+                  background: saving
+                    ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
+                    : '#2b2b2b',
+                  color: '#fff',
+                  cursor: saving ? 'default' : 'pointer',
+                },
+                onMouseEnter(e) { if (!saving) primaryBtnHover(e, true); },
+                onMouseLeave(e) { if (!saving) primaryBtnHover(e, false); },
+              }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存配置' : 'Save')),
+
+              saveMsg && h('span', {
+                key: 'save-status',
+                style: { fontSize: '13px',
+                  color: saveMsg.ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)' },
+              }, saveMsg.text),
+
+              loading && h('span', {
+                key: 'loading',
+                style: { fontSize: '13px', marginLeft: '8px',
+                  color: 'var(--dsw-alias-label-tertiary)' },
+              }, ZH ? '加载配置中…' : 'Loading config…'),
+            ]),
+          ]),
+        ]);
+      }
+
+      function renderSafetyTab() {
+        return h(React.Fragment, { key: 'safety-tab' }, [
+          h('div', { key: 'safety-card', style: cardStyle }, [
+            h('div', {
+              key: 'safety-title',
+              style: { fontSize: '14px', fontWeight: 500, marginBottom: '4px',
+                color: 'var(--dsw-alias-label-primary)' },
+            }, t.safetyTitle),
+            h('p', {
+              key: 'safety-desc',
+              style: { margin: '0 0 12px', fontSize: '12px',
+                color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' },
+            }, t.safetyDesc),
+            h('div', {
+              key: 'safety-grid',
+              style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' },
+            }, SAFETY_FIELDS.map(renderField)),
+            h('div', {
+              key: 'safety-hint',
+              style: { fontSize: '12px', marginTop: '8px',
+                color: 'var(--dsw-alias-label-tertiary)' },
+            }, t.budgetHint),
+            h('div', {
+              key: 'safety-save-row',
+              style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '12px' },
+            }, [
+              h('button', {
+                key: 'safety-save',
+                onClick: saveConfig,
+                disabled: saving,
+                style: {
+                  ...btnBase,
+                  background: saving
+                    ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
+                    : '#2b2b2b',
+                  color: '#fff',
+                  cursor: saving ? 'default' : 'pointer',
+                },
+                onMouseEnter(e) { if (!saving) primaryBtnHover(e, true); },
+                onMouseLeave(e) { if (!saving) primaryBtnHover(e, false); },
+              }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存安全配置' : 'Save')),
+              saveMsg && h('span', {
+                key: 'safety-save-status',
+                style: { fontSize: '13px',
+                  color: saveMsg.ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)' },
+              }, saveMsg.text),
+            ]),
+          ]),
+        ]);
+      }
+
+      function renderAuditTab() {
+        return h('div', { key: 'audit-card', style: cardStyle }, [
+          h('div', {
+            key: 'audit-header',
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              marginBottom: '4px' },
+          }, [
+            h('span', {
+              key: 'audit-title',
+              style: { fontSize: '14px', fontWeight: 500,
+                color: 'var(--dsw-alias-label-primary)' },
+            }, t.auditTitle),
+            h('button', {
+              key: 'audit-refresh',
+              type: 'button',
+              onClick: () => loadAudit(),
+              disabled: auditLoading,
+              style: { ...ghostBtnStyle, opacity: auditLoading ? 0.5 : 1 },
+              onMouseEnter(e) { if (!auditLoading) ghostBtnHover(e, true); },
+              onMouseLeave(e) { if (!auditLoading) ghostBtnHover(e, false); },
+            }, [
+              icon('M4 4 L9 9 M4 9 L9 4 M5 16 C5 11 8 8 12 8 C16 8 19 11 19 16 M16 14 L19 16 L21 13', { size: 12 }),
+              h('span', { key: 'label' }, t.auditRefresh),
+            ]),
+          ]),
+          h('p', {
+            key: 'audit-desc',
+            style: { margin: '0 0 8px', fontSize: '12px',
+              color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' },
+          }, t.auditDesc),
+          h('div', {
+            key: 'audit-filters',
+            style: { display: 'flex', gap: '6px', marginBottom: '10px' },
+          }, ['all', 'success', 'failed', 'aborted'].map(f => {
+            const labels = { all: t.auditFilterAll, success: t.auditFilterSuccess, failed: t.auditFilterFailed, aborted: t.auditFilterAborted };
+            const active = auditFilter === f;
+            return h('button', {
+              key: 'filter-' + f,
+              type: 'button',
+              onClick: () => loadAudit(f),
+              style: {
+                ...ghostBtnStyle,
+                fontSize: '11px',
+                height: '24px',
+                padding: '0 8px',
+                background: active ? 'var(--dsw-alias-bg-layer-2)' : 'transparent',
+                borderColor: active ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l4)',
+                color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+              },
+            }, labels[f]);
+          })),
+          auditRecords === null
+            ? h('div', { key: 'audit-placeholder', style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' } },
+                ZH ? '点「刷新」加载' : 'Click refresh to load')
+            : auditRecords.length === 0
+              ? h('div', { key: 'audit-empty', style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' } }, t.auditEmpty)
+              : h('div', {
+                  key: 'audit-list',
+                  style: { display: 'flex', flexDirection: 'column', gap: '6px',
+                    maxHeight: '400px', overflowY: 'auto' },
+                }, auditRecords.map((r, i) => {
+                  const statusColor = r.success
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : r.aborted_reason
+                      ? 'var(--dsw-alias-state-warning-primary, var(--dsw-alias-state-error-primary))'
+                      : 'var(--dsw-alias-state-error-primary)';
+                  const statusLabel = r.success
+                    ? t.done
+                    : r.aborted_reason
+                      ? t.stopped
+                      : t.failed;
+                  return h('div', {
+                    key: 'audit-' + i,
+                    style: {
+                      fontSize: '12px', lineHeight: '18px',
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: 'var(--dsw-alias-bg-layer-2)',
+                      border: '0.5px solid var(--dsw-alias-border-l4)',
+                    },
+                  }, [
+                    h('div', { key: 'row1', style: { display: 'flex', justifyContent: 'space-between' } }, [
+                      h('span', { key: 'time', style: { color: 'var(--dsw-alias-label-tertiary)' } },
+                        (r.started_at || '').slice(0, 19).replace('T', ' ')),
+                      h('span', { key: 'status', style: { color: statusColor, fontWeight: 500 } }, statusLabel),
+                    ]),
+                    h('div', { key: 'row2', style: { color: 'var(--dsw-alias-label-secondary)', marginTop: '2px' } },
+                      `${ZH ? '会话' : 'sessions'} ${r.sessions_read || 0} · `
+                      + `${ZH ? '批次' : 'batches'} ${r.batches_processed || 0} · `
+                      + `${ZH ? '调用' : 'calls'} ${r.llm_calls || 0} · `
+                      + `${ZH ? 'token' : 'tokens'} ${r.total_tokens || 0} · `
+                      + `${ZH ? '费用' : 'cost'} $${(r.cost || 0).toFixed(4)} · `
+                      + `${ZH ? '耗时' : 'time'} ${r.duration_seconds || 0}s`),
+                    r.aborted_reason && h('div', { key: 'abort', style: { color: statusColor, marginTop: '2px', fontSize: '11px' } },
+                      r.aborted_reason),
+                  ]);
+                })),
+        ]);
+      }
+
+      function renderCostTab() {
+        return h('div', { key: 'cost-card', style: cardStyle }, [
+          h('div', {
+            key: 'cost-header',
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              marginBottom: '4px' },
+          }, [
+            h('span', {
+              key: 'cost-title',
+              style: { fontSize: '14px', fontWeight: 500,
+                color: 'var(--dsw-alias-label-primary)' },
+            }, t.costTitle),
+            h('button', {
+              key: 'cost-refresh',
+              type: 'button',
+              onClick: loadCost,
+              disabled: costLoading,
+              style: { ...ghostBtnStyle, opacity: costLoading ? 0.5 : 1 },
+              onMouseEnter(e) { if (!costLoading) ghostBtnHover(e, true); },
+              onMouseLeave(e) { if (!costLoading) ghostBtnHover(e, false); },
+            }, [
+              icon('M4 4 L9 9 M4 9 L9 4 M5 16 C5 11 8 8 12 8 C16 8 19 11 19 16 M16 14 L19 16 L21 13', { size: 12 }),
+              h('span', { key: 'label' }, t.costRefresh),
+            ]),
+          ]),
+          h('p', {
+            key: 'cost-desc',
+            style: { margin: '0 0 12px', fontSize: '12px',
+              color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' },
+          }, t.costDesc),
+          costStats && costStats.stats
+            ? h('div', {
+                key: 'cost-grid',
+                style: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' },
+              }, [
+                h('div', { key: 'cost-total', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, t.costTotal),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-state-business-primary)' } },
+                    '$' + (costStats.stats.total_cost || 0).toFixed(4))),
+                h('div', { key: 'cost-tokens', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, t.costTokens),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    (costStats.stats.total_tokens || 0).toLocaleString())),
+                h('div', { key: 'cost-runs', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, t.costRuns),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    String(costStats.stats.run_count || 0))),
+                h('div', { key: 'cost-avg', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, t.costAvg),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    '$' + (costStats.stats.avg_cost || 0).toFixed(4))),
+                h('div', { key: 'cost-calls', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, t.costCalls),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    String(costStats.stats.total_llm_calls || 0))),
+                h('div', { key: 'cost-avg-tokens', style: costStatBoxStyle },
+                  h('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)' } }, ZH ? '平均 Token' : 'Avg Tokens'),
+                  h('div', { style: { fontSize: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                    (costStats.stats.avg_tokens || 0).toLocaleString())),
+              ])
+            : h('div', { key: 'cost-empty', style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary)' } },
+                costLoading ? (ZH ? '加载中…' : 'Loading…') : t.costEmpty),
+        ]);
+      }
+
+      // ===== 主渲染：标题 + TabBar + 活跃 Tab 内容 =====
+      // 外层撑满宿主主区域，承担纵向滚动；内层 section 限宽居中。
+      // TabBar 固定在顶部（sticky），内容区在下方随 activeTab 切换。
       return h('div', {
         style: {
           height: '100%',
@@ -491,354 +1293,35 @@ window.__ModuleLoader__.load({
           style: {
             display: 'flex',
             flexDirection: 'column',
-            gap: '12px',
-            maxWidth: '760px',
+            gap: '16px',
+            maxWidth: '820px',
             margin: '0 auto',
             color: 'var(--dsw-alias-label-primary)',
             fontFamily: 'var(--dsw-font-family)',
           },
         }, [
-        // 标题 + 描述
-        h('h2', {
-          key: 'title',
-          style: { margin: '0', fontSize: '18px', fontWeight: 600,
-            color: 'var(--dsw-alias-label-primary)' },
-        }, t.title),
-        h('p', {
-          key: 'desc',
-          style: { margin: '0', fontSize: '13px',
-            color: 'var(--dsw-alias-label-secondary, #666)',
-            lineHeight: '20px' },
-        }, t.desc),
-
-        // 配置表单卡片
-        h('div', { key: 'config-card', style: cardStyle }, [
-          h('div', {
-            key: 'config-title',
-            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              marginBottom: '16px' },
-          }, [
-            h('span', {
-              key: 'title-text',
-              style: { fontSize: '14px', fontWeight: 500,
-                color: 'var(--dsw-alias-label-primary)' },
-            }, ZH ? 'LLM 配置' : 'LLM Configuration'),
-            h('div', {
-              key: 'config-actions',
-              style: { display: 'flex', gap: '8px' },
-            }, [
-              // 自定义文件路径：弹输入框，读该文件回填配置
-              h('button', {
-                key: 'set-config-path',
-                type: 'button',
-                onClick: setConfigPath,
-                style: ghostBtnStyle,
-                onMouseEnter(e) { ghostBtnHover(e, true); },
-                onMouseLeave(e) { ghostBtnHover(e, false); },
-              }, [
-                icon('M4 6 L8 6 M4 10 L12 10 M4 14 L9 14 M14 4 L20 4 L20 20 L14 20 Z M16 8 L18 8 M16 12 L18 12'),
-                h('span', { key: 'label' }, ZH ? '自定义文件路径' : 'Set file path'),
-              ]),
-              // 打开配置文件：在 Finder 中 reveal config.yaml（不存在则自动创建）
-              h('button', {
-                key: 'open-config',
-                type: 'button',
-                onClick: openConfigFile,
-                style: ghostBtnStyle,
-                onMouseEnter(e) { ghostBtnHover(e, true); },
-                onMouseLeave(e) { ghostBtnHover(e, false); },
-              }, [
-                icon('M9 5 L16 5 L16 12 M13 9 L9 5 M9 5 L9 12 M4 11 L8 11 M4 14 L10 14 M4 17 L12 17'),
-                h('span', { key: 'label' }, ZH ? '打开配置文件' : 'Open config'),
-              ]),
-            ]),
-          ]),
-
-          // 自定义文件路径输入框（点按钮后展开）
-          showPathInput && h('div', {
-            key: 'path-input-row',
-            style: { display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '12px' },
-          }, [
-            h('input', {
-              key: 'path-input',
-              type: 'text',
-              value: pathInput,
-              placeholder: ZH ? '留空则用插件目录的 config.example.yaml' : 'default: plugin dir / config.example.yaml',
-              style: { ...inputStyle, flex: '1 1 auto' },
-              onChange(e) { setPathInput(e.target.value); },
-              onKeyDown(e) { if (e.key === 'Enter') confirmConfigPath(); if (e.key === 'Escape') setShowPathInput(false); },
-              onFocus(e) {
-                e.currentTarget.style.borderColor = 'var(--dsw-alias-state-business-primary)';
-                e.currentTarget.style.boxShadow = 'inset 0 0 0 0.5px var(--dsw-alias-state-business-primary)';
-              },
-              onBlur(e) {
-                e.currentTarget.style.borderColor = 'var(--dsw-alias-border-l4)';
-                e.currentTarget.style.boxShadow = 'none';
-              },
-            }),
-            h('button', {
-              key: 'confirm',
-              type: 'button',
-              onClick: confirmConfigPath,
-              style: { ...ghostBtnStyle, flex: 'none' },
-              onMouseEnter(e) { ghostBtnHover(e, true); },
-              onMouseLeave(e) { ghostBtnHover(e, false); },
-            }, ZH ? '确认' : 'OK'),
-            h('button', {
-              key: 'cancel',
-              type: 'button',
-              onClick: () => setShowPathInput(false),
-              style: { ...ghostBtnStyle, flex: 'none' },
-              onMouseEnter(e) { ghostBtnHover(e, true); },
-              onMouseLeave(e) { ghostBtnHover(e, false); },
-            }, ZH ? '取消' : 'Cancel'),
-          ]),
-
-          // 所有字段统一进一个两列 CSS Grid；长文本字段 span: true 跨两列
-          // store_path 单独提到运行卡片里渲染，不在这里
-          h('div', {
-            key: 'field-grid',
-            style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' },
-          }, FIELDS.filter(f => f.key !== 'store_path').map(renderField)),
-
-          // 保存按钮 + 状态
-          h('div', {
-            key: 'save-row',
-            style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '16px' },
-          }, [
-            // 按钮：深灰黑底（#2b2b2b），hover 更深；禁用态半透明
-            h('button', {
-              key: 'save',
-              onClick: saveConfig,
-              disabled: saving,
-              style: {
-                ...btnBase,
-                background: saving
-                  ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
-                  : '#2b2b2b',
-                color: '#fff',
-                cursor: saving ? 'default' : 'pointer',
-              },
-              onMouseEnter(e) { if (!saving) primaryBtnHover(e, true); },
-              onMouseLeave(e) { if (!saving) primaryBtnHover(e, false); },
-            }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存配置' : 'Save')),
-
-            saveMsg && h('span', {
-              key: 'save-status',
-              style: { fontSize: '13px',
-                color: saveMsg.ok
-                  ? 'var(--dsw-alias-state-success-primary)'
-                  : 'var(--dsw-alias-state-error-primary)' },
-            }, saveMsg.text),
-
-            loading && h('span', {
-              key: 'loading',
-              style: { fontSize: '13px', marginLeft: '8px',
-                color: 'var(--dsw-alias-label-tertiary)' },
-            }, ZH ? '加载配置中…' : 'Loading config…'),
-          ]),
-        ]),
-
-        // 运行卡片
-        h('div', { key: 'run-card', style: cardStyle }, [
-          h('div', {
-            key: 'run-title',
-            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-              marginBottom: '12px' },
-          }, [
-            h('span', {
-              key: 'title-text',
-              style: { fontSize: '14px', fontWeight: 500,
-                color: 'var(--dsw-alias-label-primary)' },
-            }, ZH ? '运行' : 'Run'),
-            h('div', {
-              key: 'title-actions',
-              style: { display: 'flex', gap: '8px' },
-            }, [
-              // 更换存储路径（弹原生目录选择器）
-              h('button', {
-                key: 'pick-store',
-                type: 'button',
-                title: ZH ? '更换存储路径' : 'Change store path',
-                disabled: picking,
-                onClick: pickFolder,
-                style: { ...ghostBtnStyle, opacity: picking ? 0.5 : 1 },
-                onMouseEnter(e) { if (!picking) ghostBtnHover(e, true); },
-                onMouseLeave(e) { if (!picking) ghostBtnHover(e, false); },
-              }, [
-                icon('M3 7 C3 6 4 5 5 5 L9 5 C10 5 10.5 5.5 11 6 L12 7 L19 7 C20 7 21 8 21 9 L21 17 C21 18 20 19 19 19 L5 19 C4 19 3 18 3 17 Z'),
-                h('span', { key: 'label' }, ZH ? '更换存储路径' : 'Change path'),
-              ]),
-              // 打开当前记忆文件夹
-              h('button', {
-                key: 'open-store',
-                type: 'button',
-                title: ZH ? '打开记忆文件夹' : 'Open memory folder',
-                onClick: openStore,
-                style: ghostBtnStyle,
-                onMouseEnter(e) { ghostBtnHover(e, true); },
-                onMouseLeave(e) { ghostBtnHover(e, false); },
-              }, [
-                icon('M4 11 L8 11 M4 14 L10 14 M4 17 L12 17', { paths: ['M3 7 C3 6 4 5 5 5 L9 5 C10 5 10.5 5.5 11 6 L12 7 L19 7 C20 7 21 8 21 9 L21 17 C21 18 20 19 19 19 L5 19 C4 19 3 18 3 17 Z', 'M9 11 L13 11 M9 14 L15 14 M9 17 L12 17'] }),
-                h('span', { key: 'label' }, ZH ? '打开文件夹' : 'Open folder'),
-              ]),
-            ]),
-          ]),
-
-          // 记忆存储路径：输入框（按钮已移到标题行）
-          // 改完点「保存路径」生效，再点「立即运行」落盘到新路径
-          renderStorePathField(),
-
-          h('div', {
-            key: 'actions',
-            style: { display: 'flex', gap: '12px', alignItems: 'center', marginTop: '8px' },
-          }, [
-            // 保存配置（含路径）：复用配置卡片的 saveConfig
-            h('button', {
-              key: 'save-path',
-              onClick: saveConfig,
-              disabled: saving,
-              style: {
-                ...btnBase,
-                background: saving
-                  ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
-                  : '#2b2b2b',
-                color: '#fff',
-                cursor: saving ? 'default' : 'pointer',
-              },
-              onMouseEnter(e) { if (!saving) primaryBtnHover(e, true); },
-              onMouseLeave(e) { if (!saving) primaryBtnHover(e, false); },
-            }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存路径' : 'Save')),
-
-            h('button', {
-              key: 'run',
-              onClick: runNow,
-              disabled: running,
-              style: {
-                ...btnBase,
-                background: running
-                  ? 'color-mix(in srgb, #2b2b2b 50%, transparent)'
-                  : '#2b2b2b',
-                color: '#fff',
-                cursor: running ? 'default' : 'pointer',
-              },
-              onMouseEnter(e) { if (!running) primaryBtnHover(e, true); },
-              onMouseLeave(e) { if (!running) primaryBtnHover(e, false); },
-            }, running ? t.running : t.run),
-
-            saveMsg && h('span', {
-              key: 'save-status',
-              style: { fontSize: '13px',
-                color: saveMsg.ok
-                  ? 'var(--dsw-alias-state-success-primary)'
-                  : 'var(--dsw-alias-state-error-primary)' },
-            }, saveMsg.text),
-
-            result && h('span', {
-              key: 'status',
-              style: {
-                fontSize: '13px',
-                color: result.ok
-                  ? 'var(--dsw-alias-state-success-primary)'
-                  : 'var(--dsw-alias-state-error-primary)',
-              },
-            }, result.ok ? t.done : t.failed),
-          ]),
-        ]),
-
-        // 结果卡片
-        result && result.result && h('div', {
-          key: 'result',
-          style: { ...cardStyle, fontFamily: 'var(--ds-font-family-code)' },
-        }, [
-          h('div', {
-            key: 'result-label',
-            style: { fontSize: '12px', marginBottom: '8px',
-              color: 'var(--dsw-alias-label-tertiary)' },
-          }, t.resultTitle),
-          h('pre', {
-            key: 'result-pre',
-            style: {
-              margin: '0', fontSize: '12px', lineHeight: '18px',
-              color: 'var(--dsw-alias-label-secondary)',
-              whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-            },
-          }, formatResult(result.result)),
-        ]),
-
-        // 结果（直接返回的）
-        result && !result.result && h('div', {
-          key: 'result-raw',
-          style: { ...cardStyle, fontFamily: 'var(--ds-font-family-code)' },
-        }, [
-          h('div', {
-            key: 'raw-label',
-            style: { fontSize: '12px', marginBottom: '8px',
-              color: 'var(--dsw-alias-label-tertiary)' },
-          }, t.resultTitle),
-          h('pre', {
-            key: 'raw-pre',
-            style: {
-              margin: '0', fontSize: '12px', lineHeight: '18px',
-              color: 'var(--dsw-alias-label-secondary)',
-              whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-            },
-          }, JSON.stringify(result, null, 2)),
-        ]),
-
-        // 依赖缺失提示：stderr 里匹配 No module named 时给安装命令
-        result && !result.ok && /No module named/.test(result.stderr || '') && h('div', {
-          key: 'dep-hint',
-          style: {
-            ...cardStyle,
-            background: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 8%, var(--dsw-alias-settings-card-fill))',
-            borderColor: 'color-mix(in srgb, var(--dsh-alias-state-warning-primary, var(--dsw-alias-state-error-primary)) 30%, transparent)',
-          },
-        }, [
-          h('div', {
-            key: 'dep-hint-title',
-            style: { fontSize: '13px', fontWeight: 600, marginBottom: '8px',
+          // 标题 + 描述（始终可见，不随 Tab 切换）
+          h('h2', {
+            key: 'title',
+            style: { margin: '0', fontSize: '18px', fontWeight: 600,
               color: 'var(--dsw-alias-label-primary)' },
-          }, t.depHintTitle),
-          h('div', {
-            key: 'dep-hint-body',
-            style: { fontSize: '13px', lineHeight: '18px', marginBottom: '10px',
-              color: 'var(--dsw-alias-label-secondary)' },
-          }, t.depHintBody),
-          h('pre', {
-            key: 'dep-hint-cmd',
-            style: {
-              margin: '0', fontSize: '12px', lineHeight: '18px',
-              padding: '10px', borderRadius: '6px',
-              background: 'var(--dsw-alias-bg-layer-3)',
-              color: 'var(--dsw-alias-label-primary)',
-              whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-            },
-          }, ZH
-            ? 'cd <插件目录>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <插件目录>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'
-            : 'cd <plugin dir>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <plugin dir>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'),
-        ]),
+          }, t.title),
+          h('p', {
+            key: 'desc',
+            style: { margin: '0', fontSize: '13px',
+              color: 'var(--dsw-alias-label-secondary, #666)',
+              lineHeight: '20px' },
+          }, t.desc),
 
-        // 错误
-        error && h('div', {
-          key: 'error',
-          style: {
-            ...cardStyle,
-            background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, var(--dsw-alias-settings-card-fill))',
-            borderColor: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 30%, transparent)',
-          },
-        }, [
-          h('div', {
-            key: 'error-label',
-            style: { fontSize: '12px', marginBottom: '4px',
-              color: 'var(--dsw-alias-state-error-primary)' },
-          }, t.errorTitle),
-          h('div', {
-            key: 'error-msg',
-            style: { fontSize: '13px', lineHeight: '18px',
-              color: 'var(--dsw-alias-label-primary)' },
-          }, error),
-        ]),
+          // Tab 栏
+          h(TabBar, { key: 'tabbar' }),
+
+          // 活跃 Tab 的内容
+          activeTab === 'run' && renderRunTab(),
+          activeTab === 'llm' && renderLLMConfigTab(),
+          activeTab === 'safety' && renderSafetyTab(),
+          activeTab === 'audit' && renderAuditTab(),
+          activeTab === 'cost' && renderCostTab(),
         ]),
       ]);
     }
@@ -855,6 +1338,18 @@ window.__ModuleLoader__.load({
         `expired: ${r.expired}`,
         `decayed: ${r.decayed}`,
       ];
+      if (r.llm_calls !== undefined) {
+        lines.push(`llm_calls: ${r.llm_calls}`);
+      }
+      if (r.total_tokens !== undefined) {
+        lines.push(`tokens: ${r.total_tokens} (in=${r.prompt_tokens || 0} / out=${r.completion_tokens || 0})`);
+      }
+      if (r.cost !== undefined) {
+        lines.push(`cost: $${(r.cost || 0).toFixed(6)}`);
+      }
+      if (r.aborted_reason) {
+        lines.push(`aborted: ${r.aborted_reason}`);
+      }
       if (r.errors && r.errors.length) {
         lines.push('', 'errors:');
         r.errors.forEach(e => lines.push(`  ${e}`));

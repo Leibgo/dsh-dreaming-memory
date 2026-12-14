@@ -16,6 +16,7 @@ import uuid
 from typing import Protocol
 
 from adapters.protocol import Message
+from core.llm_client import LLMResponse
 from core.scorer import score
 from core.writer import Memory
 
@@ -33,9 +34,9 @@ VALID_TYPES = {
 
 
 class LLMClient(Protocol):
-    """LLM 客户端接口：输入 prompt，返回文本。"""
+    """LLM 客户端接口：输入 prompt，返回 LLMResponse(text, usage)。"""
 
-    def complete(self, prompt: str) -> str: ...
+    def complete(self, prompt: str) -> LLMResponse: ...
 
 
 def _build_prompt(messages: list[Message]) -> str:
@@ -87,6 +88,14 @@ class Extractor:
         self.llm = llm
         self.max_items = max_items_per_run
         self.batch_size = batch_size
+        # 本次 run 累计的 token usage + 调用次数，pipeline 读走后 reset
+        self.usage_accum: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.call_count: int = 0
+
+    def reset_usage(self) -> None:
+        """每次 run 开始前由 pipeline 调用，清零累计。"""
+        self.usage_accum = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self.call_count = 0
 
     def extract(self, messages: list[Message]) -> list[Memory]:
         """从一批消息抽取 memory，返回打分后的 Memory 列表。
@@ -131,7 +140,15 @@ class Extractor:
     def _extract_batch(self, batch: list[Message]) -> list[dict]:
         """抽取一个 batch，返回原始 dict 列表（未校验）。"""
         prompt = _build_prompt(batch)
-        raw = self.llm.complete(prompt)
+        resp = self.llm.complete(prompt)
+        raw = resp.text if isinstance(resp, LLMResponse) else str(resp)
+        # 累计 token usage（OpenAI 兼容格式）
+        usage = resp.usage if isinstance(resp, LLMResponse) else {}
+        self.call_count += 1
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            v = usage.get(k)
+            if isinstance(v, (int, float)):
+                self.usage_accum[k] += int(v)
         items = self._parse(raw)
         # 校验每个 item
         valid: list[dict] = []
@@ -226,10 +243,13 @@ class Extractor:
 
 
 class MockLLMClient:
-    """测试用：返回预设的 JSON，不调模型。"""
+    """测试用：返回预设的 JSON，不调模型。带假 usage 便于测试费用统计。"""
 
     def __init__(self, response: str = "[]"):
         self._response = response
 
-    def complete(self, prompt: str) -> str:
-        return self._response
+    def complete(self, prompt: str) -> LLMResponse:
+        return LLMResponse(
+            text=self._response,
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        )

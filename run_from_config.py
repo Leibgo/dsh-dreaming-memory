@@ -64,7 +64,7 @@ def main() -> int:
         result = pipeline.run()
         # 结果序列化到 stdout，插件 Host 端从 child.stdout 读
         print(json.dumps({
-            "ok": len(result.errors) == 0,
+            "ok": result.success,
             "result": {
                 "sessions_read": result.sessions_read,
                 "messages_read": result.messages_read,
@@ -75,10 +75,16 @@ def main() -> int:
                 "conflicts": result.conflicts,
                 "expired": result.expired,
                 "decayed": result.decayed,
+                "llm_calls": result.llm_calls,
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "total_tokens": result.total_tokens,
+                "cost": round(result.cost, 6),
+                "aborted_reason": result.aborted_reason,
                 "errors": result.errors,
             },
         }, ensure_ascii=False))
-        return 0 if not result.errors else 1
+        return 0 if result.success else 1
     except Exception as e:
         logging.exception("pipeline failed")
         print(json.dumps({"ok": False, "error": str(e)}))

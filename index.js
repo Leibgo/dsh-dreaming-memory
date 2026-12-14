@@ -17,22 +17,30 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 打包后 __dirname 是 node_modules/<包名>/，Python 代码随插件一起装。
 const PROJECT_ROOT = __dirname;
 const ROUTE_RUN = '/api/dreaming-run';
+const ROUTE_STOP = '/api/dreaming-stop';
 const ROUTE_CONFIG = '/api/dreaming-config';
 const ROUTE_PICK = '/api/dreaming-pick';
 const ROUTE_OPEN_STORE = '/api/dreaming-open-store';
 const ROUTE_OPEN_CONFIG = '/api/dreaming-open-config';
 const ROUTE_READ_CONFIG_FILE = '/api/dreaming-read-config-file';
+const ROUTE_AUDIT = '/api/dreaming-audit';
+const ROUTE_COST = '/api/dreaming-cost';
 
 export const inject = ['connection'];
 
-// 可编辑的字段白名单：暴露 LLM 相关配置 + 记忆存储路径 + 配置文件路径
+// 可编辑的字段白名单：暴露 LLM 相关配置 + 记忆存储路径 + 配置文件路径 + 运行安全（预算熔断）
 const EDITABLE_FIELDS = [
   'provider', 'base_url', 'model_name', 'api_key',
   'temperature', 'max_tokens', 'timeout', 'max_retries', 'base_backoff',
   'batch_size', 'max_items_per_run',
   'store_path',
   'config_path',
+  // 运行安全：预算熔断
+  'budget_limit', 'max_requests_per_run', 'input_price_per_1m', 'output_price_per_1m',
 ];
+
+// 当前正在运行的 pipeline 子进程引用，用于 stop
+let currentChild = null;
 
 export function apply(ctx, rawConfig) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
@@ -126,6 +134,13 @@ export function apply(ctx, rawConfig) {
     }
     const scriptPath = resolve(PROJECT_ROOT, 'run_from_config.py');
 
+    // 清理上次可能残留的中断信号文件
+    const live = readConfig();
+    const storePath = live.store_path || config.store_path || './store';
+    const storeAbs = isAbsolute(storePath) ? storePath : resolve(PROJECT_ROOT, storePath);
+    const interruptFile = resolve(storeAbs, '.interrupt');
+    try { if (existsSync(interruptFile)) { import('node:fs').then(fs => fs.unlinkSync(interruptFile)); } } catch {}
+
     console.log('[dreaming-memory] starting pipeline run, config:', configFile);
 
     return new Promise((resolvePromise) => {
@@ -134,6 +149,7 @@ export function apply(ctx, rawConfig) {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: { ...process.env },
       });
+      currentChild = child;
 
       let stdout = '';
       let stderr = '';
@@ -143,6 +159,7 @@ export function apply(ctx, rawConfig) {
       child.stdin.end(); // 不写 stdin，配置走 argv
 
       child.on('close', (code) => {
+        currentChild = null;
         const ok = code === 0;
         console.log(ok ? '[dreaming-memory] pipeline run completed'
           : `[dreaming-memory] pipeline run failed (exit ${code})`);
@@ -153,10 +170,73 @@ export function apply(ctx, rawConfig) {
       });
 
       child.on('error', (err) => {
+        currentChild = null;
         console.error('[dreaming-memory] failed to spawn python:', err.message);
         resolvePromise({ ok: false, stdout: '', stderr: err.message, exitCode: -1 });
       });
     });
+  }
+
+  // --- 中断正在运行的 pipeline ---
+  // 先写中断信号文件（pipeline 在批次边界检查），再 kill 进程。
+  // 双保险：即使 kill 信号没生效，pipeline 也会在下一批边界主动停。
+  async function stopRun() {
+    const stopped = { signal_written: false, killed: false };
+
+    // 1. 写中断信号文件到 store 目录
+    const live = readConfig();
+    const storePath = live.store_path || config.store_path || './store';
+    const storeAbs = isAbsolute(storePath) ? storePath : resolve(PROJECT_ROOT, storePath);
+    const interruptFile = resolve(storeAbs, '.interrupt');
+    try {
+      mkdirSync(storeAbs, { recursive: true });
+      writeFileSync(interruptFile, String(process.pid), { mode: 0o600 });
+      stopped.signal_written = true;
+      console.log('[dreaming-memory] interrupt signal written:', interruptFile);
+    } catch (e) {
+      console.warn('[dreaming-memory] failed to write interrupt signal:', e.message);
+    }
+
+    // 2. kill 子进程
+    if (currentChild) {
+      try {
+        // 先 SIGTERM 给 Python 一个清理机会，3 秒后 SIGKILL
+        currentChild.kill('SIGTERM');
+        stopped.killed = true;
+        console.log('[dreaming-memory] sent SIGTERM to pipeline child pid:', currentChild.pid);
+        // 3 秒后如果还活着，SIGKILL
+        const child = currentChild;
+        setTimeout(() => {
+          try {
+            if (!child.killed) child.kill('SIGKILL');
+          } catch {}
+        }, 3000);
+      } catch (e) {
+        console.warn('[dreaming-memory] failed to kill child:', e.message);
+      }
+    } else {
+      console.log('[dreaming-memory] no running pipeline to stop');
+    }
+
+    return stopped;
+  }
+
+  // --- 审计日志查询 / 费用统计 ---
+  // 直接读 store/audit.jsonl，不调 Python（避免依赖 venv）
+  function readAuditLog() {
+    const live = readConfig();
+    const storePath = live.store_path || config.store_path || './store';
+    const storeAbs = isAbsolute(storePath) ? storePath : resolve(PROJECT_ROOT, storePath);
+    const auditFile = resolve(storeAbs, 'audit.jsonl');
+    if (!existsSync(auditFile)) return [];
+    const text = readFileSync(auditFile, 'utf-8');
+    const records = [];
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try { records.push(JSON.parse(trimmed)); } catch {}
+    }
+    return records;
   }
 
   // --- 配置读写 ---
@@ -199,7 +279,7 @@ export function apply(ctx, rawConfig) {
     // 确保父目录存在
     try { mkdirSync(dirname(configFile), { recursive: true }); } catch {}
     // 重写策略：固定模板 + fresh 值，保证 UI 字段始终同步。
-    const v = (k, d) => fresh[k] !== undefined ? fresh[k] : d;
+    const v = (k, d) => fresh[k] !== undefined && fresh[k] !== '' ? fresh[k] : d;
     const yaml =
       '# dsh-dreaming-memory 配置\n' +
       '# 由 DSH 插件 UI 保存时自动同步生成。手动编辑后请勿与 UI 冲突。\n\n' +
@@ -224,7 +304,13 @@ export function apply(ctx, rawConfig) {
       `  batch_size: ${v('batch_size', 5)}\n\n` +
       'redaction:\n' +
       '  enabled: true\n' +
-      '  patterns: [api_key, password, token, private_key, cookie, phone_cn, id_card_cn, aws_key, github_token, jwt]\n';
+      '  patterns: [api_key, password, token, private_key, cookie, phone_cn, id_card_cn, aws_key, github_token, jwt]\n\n' +
+      '# 运行安全：预算熔断\n' +
+      'budget:\n' +
+      `  budget_limit: ${v('budget_limit', '')}            # 单次 run 费用上限（货币，如 1.0=1 美元）。空=不限\n` +
+      `  max_requests_per_run: ${v('max_requests_per_run', '')}   # 单次 run LLM 请求次数上限。空=不限\n` +
+      `  input_price_per_1m: ${v('input_price_per_1m', 0.0)}      # 输入 token 单价 / 1M\n` +
+      `  output_price_per_1m: ${v('output_price_per_1m', 0.0)}     # 输出 token 单价 / 1M\n`;
     writeFileSync(configFile, yaml, { mode: 0o600 });
     console.log('[dreaming-memory] synced config.yaml');
   }
@@ -240,10 +326,13 @@ export function apply(ctx, rawConfig) {
       for (const key of EDITABLE_FIELDS) {
         if (key in updates) {
           // 数字字段转类型
-          if (['temperature', 'base_backoff'].includes(key)) {
-            next[key] = parseFloat(updates[key]);
-          } else if (['max_tokens', 'timeout', 'max_retries', 'batch_size', 'max_items_per_run'].includes(key)) {
-            next[key] = parseInt(updates[key], 10);
+          if (['temperature', 'base_backoff', 'budget_limit', 'input_price_per_1m', 'output_price_per_1m'].includes(key)) {
+            const parsed = parseFloat(updates[key]);
+            // budget_limit / max_requests_per_run 允许空字符串=不限
+            next[key] = (updates[key] === '' || updates[key] === null) ? '' : (isNaN(parsed) ? updates[key] : parsed);
+          } else if (['max_tokens', 'timeout', 'max_retries', 'batch_size', 'max_items_per_run', 'max_requests_per_run'].includes(key)) {
+            const parsed = parseInt(updates[key], 10);
+            next[key] = (updates[key] === '' || updates[key] === null) ? '' : (isNaN(parsed) ? updates[key] : parsed);
           } else {
             next[key] = updates[key];
           }
@@ -298,6 +387,9 @@ export function apply(ctx, rawConfig) {
       requestBody: 'buffered',
       fetch: async () => {
         try {
+          if (currentChild) {
+            return Response.json({ ok: false, error: 'a pipeline run is already in progress' });
+          }
           const result = await runOnce();
           return Response.json(result);
         } catch (e) {
@@ -306,6 +398,107 @@ export function apply(ctx, rawConfig) {
       },
     }),
     'dreaming-memory: run route'
+  );
+
+  // --- 中断正在运行的 pipeline ---
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_STOP,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          const stopped = await stopRun();
+          return Response.json({ ok: true, ...stopped });
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message });
+        }
+      },
+    }),
+    'dreaming-memory: stop route'
+  );
+
+  // --- 审计日志查询 ---
+  // GET 参数：status=success|failed|aborted, since=ISO, until=ISO, limit=N
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_AUDIT,
+      methods: ['GET'],
+      fetch: async (req) => {
+        try {
+          const url = new URL(req.url, 'http://localhost');
+          const status = url.searchParams.get('status') || undefined;
+          const since = url.searchParams.get('since') || undefined;
+          const until = url.searchParams.get('until') || undefined;
+          const limit = parseInt(url.searchParams.get('limit') || '50', 10);
+
+          let records = readAuditLog();
+
+          // status 过滤
+          if (status) {
+            records = records.filter(r => {
+              if (status === 'success') return r.success === true;
+              if (status === 'failed') return r.success === false;
+              if (status === 'aborted') return !!r.aborted_reason;
+              return true;
+            });
+          }
+          // 时间过滤
+          if (since) records = records.filter(r => (r.started_at || '') >= since);
+          if (until) records = records.filter(r => (r.started_at || '') <= until);
+
+          // 按时间倒序
+          records.sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+          records = records.slice(0, limit || 50);
+
+          return Response.json({ ok: true, records, count: records.length });
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message });
+        }
+      },
+    }),
+    'dreaming-memory: audit route'
+  );
+
+  // --- 费用统计 ---
+  // GET 参数：limit=N（统计最近 N 次 run，默认 50）
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_COST,
+      methods: ['GET'],
+      fetch: async (req) => {
+        try {
+          const url = new URL(req.url, 'http://localhost');
+          const limit = parseInt(url.searchParams.get('limit') || '50', 10);
+          let records = readAuditLog();
+          records.sort((a, b) => (b.started_at || '').localeCompare(a.started_at || ''));
+          records = records.slice(0, limit || 50);
+
+          const total_cost = records.reduce((s, r) => s + (r.cost || 0), 0);
+          const total_tokens = records.reduce((s, r) => s + (r.total_tokens || 0), 0);
+          const total_llm_calls = records.reduce((s, r) => s + (r.llm_calls || 0), 0);
+          const success_count = records.filter(r => r.success === true).length;
+          const failed_count = records.filter(r => r.success === false).length;
+          const aborted_count = records.filter(r => !!r.aborted_reason).length;
+
+          const stats = {
+            run_count: records.length,
+            total_cost: Math.round(total_cost * 1e6) / 1e6,
+            total_tokens,
+            total_llm_calls,
+            success_count,
+            failed_count,
+            aborted_count,
+            avg_cost: records.length ? Math.round(total_cost / records.length * 1e6) / 1e6 : 0,
+            avg_tokens: records.length ? Math.floor(total_tokens / records.length) : 0,
+          };
+          return Response.json({ ok: true, stats, recent_runs: records });
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message });
+        }
+      },
+    }),
+    'dreaming-memory: cost route'
   );
 
   // --- 选文件夹（原生目录选择器）---
@@ -482,6 +675,11 @@ export function apply(ctx, rawConfig) {
             batch_size: num('batch_size', 'extraction:', 5),
             max_items_per_run: num('max_items_per_run', 'extraction:', 200),
             store_path: pick('store_path', '') || './store',
+            // 运行安全字段（从 budget 段提取）
+            budget_limit: pick('budget_limit', 'budget:') || '',
+            max_requests_per_run: pick('max_requests_per_run', 'budget:') || '',
+            input_price_per_1m: num('input_price_per_1m', 'budget:', 0.0),
+            output_price_per_1m: num('output_price_per_1m', 'budget:', 0.0),
           };
           return Response.json({ ok: true, config, path: abs });
         } catch (e) {
@@ -492,7 +690,7 @@ export function apply(ctx, rawConfig) {
     'dreaming-memory: read config file route'
   );
 
-  console.log('[dreaming-memory] host plugin active, routes:', ROUTE_CONFIG, ROUTE_RUN, ROUTE_PICK, ROUTE_OPEN_STORE, ROUTE_OPEN_CONFIG, ROUTE_READ_CONFIG_FILE);
+  console.log('[dreaming-memory] host plugin active, routes:', ROUTE_CONFIG, ROUTE_RUN, ROUTE_STOP, ROUTE_PICK, ROUTE_OPEN_STORE, ROUTE_OPEN_CONFIG, ROUTE_READ_CONFIG_FILE, ROUTE_AUDIT, ROUTE_COST);
 
   return () => {
     console.log('[dreaming-memory] host plugin unloaded');
