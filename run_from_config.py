@@ -12,12 +12,24 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 import sys
 from pathlib import Path
 
 import yaml
 
 from core.config import build_pipeline_from_dict
+
+log = logging.getLogger(__name__)
+
+
+def _on_sigterm(signum, frame):
+    """SIGTERM 不立即退出，等 pipeline 在批次边界看到 .interrupt 后自己停。
+
+    直接退出可能在 index.json 写到一半时被砍，留下半截 JSON。
+    这里只记日志，让当前批次跑完；Node 端超时后会补 SIGKILL 兜底。
+    """
+    log.warning("received SIGTERM, finish current batch then stop at next boundary")
 
 
 def main() -> int:
@@ -26,6 +38,9 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,  # 日志走 stderr，stdout 留给结果 JSON
     )
+
+    # 停止按钮先写 .interrupt 再发 SIGTERM，这里接管 SIGTERM，避免写入被硬中断。
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     config_dict = None
     error_msg = None

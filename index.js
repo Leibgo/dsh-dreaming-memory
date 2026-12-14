@@ -178,10 +178,14 @@ export function apply(ctx, rawConfig) {
   }
 
   // --- 中断正在运行的 pipeline ---
-  // 先写中断信号文件（pipeline 在批次边界检查），再 kill 进程。
-  // 双保险：即使 kill 信号没生效，pipeline 也会在下一批边界主动停。
+  // 分三步：写中断信号文件 → SIGTERM → 超时 SIGKILL。
+  // pipeline 在批次边界检查信号文件，Python 侧的 SIGTERM handler 只记日志不退出，
+  // 让当前批次跑完再自己停，避免在 index.json 写到一半时被砍。
+  // 超时兜底：如果卡在 LLM 调用里迟迟到不了边界，再 SIGKILL。
+  const STOP_GRACE_MS = 10000;
+
   async function stopRun() {
-    const stopped = { signal_written: false, killed: false };
+    const stopped = { signal_written: false, killed: false, forced: false };
 
     // 1. 写中断信号文件到 store 目录
     const live = readConfig();
@@ -197,26 +201,42 @@ export function apply(ctx, rawConfig) {
       console.warn('[dreaming-memory] failed to write interrupt signal:', e.message);
     }
 
-    // 2. kill 子进程
-    if (currentChild) {
-      try {
-        // 先 SIGTERM 给 Python 一个清理机会，3 秒后 SIGKILL
-        currentChild.kill('SIGTERM');
-        stopped.killed = true;
-        console.log('[dreaming-memory] sent SIGTERM to pipeline child pid:', currentChild.pid);
-        // 3 秒后如果还活着，SIGKILL
-        const child = currentChild;
-        setTimeout(() => {
-          try {
-            if (!child.killed) child.kill('SIGKILL');
-          } catch {}
-        }, 3000);
-      } catch (e) {
-        console.warn('[dreaming-memory] failed to kill child:', e.message);
-      }
-    } else {
+    const child = currentChild;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       console.log('[dreaming-memory] no running pipeline to stop');
+      return stopped;
     }
+
+    // 2. SIGTERM：Python handler 捕获后不退出，等批次边界检查信号文件
+    try {
+      child.kill('SIGTERM');
+      stopped.killed = true;
+      console.log('[dreaming-memory] sent SIGTERM to pipeline child pid:', child.pid);
+    } catch (e) {
+      console.warn('[dreaming-memory] failed to send SIGTERM:', e.message);
+    }
+
+    // 3. 等它自己退；STOP_GRACE_MS 后还活着就 SIGKILL
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGKILL');
+            stopped.forced = true;
+            console.log('[dreaming-memory] SIGKILL after grace period:', child.pid);
+          } catch {}
+        }
+        finish();
+      }, STOP_GRACE_MS);
+      child.once('exit', finish);
+    });
 
     return stopped;
   }
