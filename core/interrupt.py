@@ -19,7 +19,8 @@ from pathlib import Path
 class InterruptSignal:
     """文件式中断信号。
 
-    pipeline 在每个批次边界调 check()，返回 True 则停止推进 cursor。
+    pipeline 在每个批次边界调 check()，返回 True 则停止后续批次；
+    当前已完成批次已经推进 cursor。
     Node 端调 trigger() 写信号文件，pipeline 跑完或终止后调 clear() 清理。
     """
 

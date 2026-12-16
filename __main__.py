@@ -11,22 +11,23 @@
   # 只读取不抽取（dry run，看增量消息）
   python -m dreaming --config config.yaml read
 
-  # 注入测试：看当前 top-k 记忆
-  python -m dreaming --config config.yaml inject "当前对话主题"
+  # 注入测试：按 query 做 hybrid 召回
+  python __main__.py --config config.yaml inject --query "当前对话主题"
+
+  # 全量重建派生检索索引
+  python __main__.py --config config.yaml rebuild-index
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
-import os
 import sys
 
-from core.config import Config, build_pipeline, build_extractor, build_adapter
+from core.config import Config, build_pipeline, build_adapter, build_embedder
 from core.writer import MemoryWriter
-from core.retriever import retrieve
 from core.injector import inject
+from core.index_sync import IndexSync, load_indexes
 
 
 def cmd_run(args):
@@ -62,21 +63,45 @@ def cmd_read(args):
 
 
 def cmd_inject(args):
-    """打印当前 top-k 记忆。"""
+    """打印当前 top-k / hybrid 记忆。"""
     cfg = Config.from_yaml(args.config)
     writer = MemoryWriter(cfg.store_path)
     memories = list(writer.load_index().values())
-    inj_cfg = cfg.injection
+    inj_cfg = dict(cfg.injection)
+    query = args.query or args.topic
+    vector_index, bm25_index = load_indexes(cfg.store_path)
+    embedder = build_embedder(cfg)
     text = inject(
         memories,
         top_k=inj_cfg.get("top_k", 8),
         types=inj_cfg.get("types"),
         min_importance=inj_cfg.get("min_importance", 0.0),
+        query=query,
+        vector_index=vector_index,
+        bm25_index=bm25_index,
+        embedder=embedder,
+        retrieve_cfg=inj_cfg,
+        show_scores=inj_cfg.get("show_scores", True),
     )
     if text:
         print(text)
     else:
         print("(no active memories)")
+    return 0
+
+
+def cmd_rebuild_index(args):
+    """从 index.json 全量重建向量 + BM25 派生索引。"""
+    cfg = Config.from_yaml(args.config)
+    writer = MemoryWriter(cfg.store_path)
+    memories = list(writer.load_index().values())
+    embedder = build_embedder(cfg)
+    sync = IndexSync(cfg.store_path, embedder=embedder)
+    sync.rebuild(memories)
+    print(
+        f"rebuilt indexes under {cfg.store_path}: "
+        f"active={sum(1 for m in memories if m.status == 'active')}"
+    )
     return 0
 
 
@@ -116,8 +141,16 @@ def main():
     p_read.set_defaults(func=cmd_read)
 
     p_inject = sub.add_parser("inject", help="打印当前可注入记忆")
-    p_inject.add_argument("topic", nargs="?", help="当前对话主题")
+    p_inject.add_argument("topic", nargs="?", help="当前对话主题（兼容旧用法）")
+    p_inject.add_argument(
+        "--query", "-q", default=None, help="检索 query（启用 hybrid 召回）"
+    )
     p_inject.set_defaults(func=cmd_inject)
+
+    p_rebuild = sub.add_parser(
+        "rebuild-index", help="从 index.json 全量重建向量/BM25 索引"
+    )
+    p_rebuild.set_defaults(func=cmd_rebuild_index)
 
     p_list = sub.add_parser("list", help="列出所有记忆")
     p_list.set_defaults(func=cmd_list)

@@ -25,10 +25,14 @@ const ROUTE_OPEN_CONFIG = '/api/dreaming-open-config';
 const ROUTE_READ_CONFIG_FILE = '/api/dreaming-read-config-file';
 const ROUTE_AUDIT = '/api/dreaming-audit';
 const ROUTE_COST = '/api/dreaming-cost';
+const ROUTE_EMB_STATUS = '/api/dreaming-embedding-status';
+const ROUTE_EMB_START = '/api/dreaming-embedding-start';
+const ROUTE_EMB_STOP = '/api/dreaming-embedding-stop';
+const ROUTE_EMB_PING = '/api/dreaming-embedding-ping';
 
 export const inject = ['connection'];
 
-// 可编辑的字段白名单：暴露 LLM 相关配置 + 记忆存储路径 + 配置文件路径 + 运行安全（预算熔断）
+// 可编辑的字段白名单：暴露 LLM 相关配置 + 记忆存储路径 + 配置文件路径 + 运行安全（预算熔断）+ Embedding
 const EDITABLE_FIELDS = [
   'provider', 'base_url', 'model_name', 'api_key',
   'temperature', 'max_tokens', 'timeout', 'max_retries', 'base_backoff',
@@ -37,10 +41,27 @@ const EDITABLE_FIELDS = [
   'config_path',
   // 运行安全：预算熔断
   'budget_limit', 'max_requests_per_run', 'input_price_per_1m', 'output_price_per_1m',
+  // Embedding / 记忆召回
+  'embedding_mode', 'embedding_model', 'embedding_base_url', 'embedding_api_key',
+  'embedding_local_port', 'embedding_hf_endpoint', 'embedding_query_instruction',
 ];
 
 // 当前正在运行的 pipeline 子进程引用，用于 stop
 let currentChild = null;
+
+// 本地 Embedding 子进程托管状态
+let embeddingChild = null;
+let embeddingState = {
+  status: 'stopped', // stopped | starting | running | error
+  port: 8765,
+  model: 'BAAI/bge-small-zh-v1.5',
+  pid: null,
+  error: null,
+  startedAt: null,
+};
+let embeddingStderrTail = '';
+const EMBEDDING_HEALTH_TIMEOUT_MS = 120000;
+const EMBEDDING_HEALTH_POLL_MS = 1000;
 
 export function apply(ctx, rawConfig) {
   const config = rawConfig && typeof rawConfig === 'object' ? rawConfig : {};
@@ -113,7 +134,7 @@ export function apply(ctx, rawConfig) {
   }
 
   // Python 解释器选择：
-  // - 优先用插件目录里的 .venv（pyproject 要求 >=3.11 + pyyaml/zstandard）
+  // - 优先用插件目录里的 .venv（pyproject 要求 >=3.11 + pyyaml/zstandard/numpy）
   // - .venv 不存在则回退系统 python3（大概率没装 pyyaml，会报 ModuleNotFoundError，
   //   错误信息会透到 UI，提示用户去项目根目录建 venv 装依赖——见 docs/DETAIL.md）
   // venv 不进 npm 包（.npmignore 排除），需要用户在项目根目录手动建。
@@ -123,6 +144,245 @@ export function apply(ctx, rawConfig) {
   const venvPython = existsSync(VENV_PYTHON) ? VENV_PYTHON
     : existsSync(VENV_PYTHON_WIN) ? VENV_PYTHON_WIN : null;
 
+  function embeddingSnapshot() {
+    // 仅失败时把日志带回 UI；启动成功不展示 INFO/进度条
+    const snap = { ...embeddingState };
+    if (embeddingState.status === 'error') {
+      snap.stderr_tail = embeddingStderrTail.slice(-800);
+    }
+    return snap;
+  }
+
+  function resolveEmbeddingSettings(live) {
+    const mode = live.embedding_mode || 'off';
+    const port = parseInt(live.embedding_local_port || '8765', 10) || 8765;
+    const model = live.embedding_model || 'BAAI/bge-small-zh-v1.5';
+    const baseUrl = live.embedding_base_url
+      || (mode === 'local' ? `http://127.0.0.1:${port}/v1` : 'http://127.0.0.1:8765/v1');
+    return {
+      mode,
+      port,
+      model,
+      baseUrl,
+      apiKey: live.embedding_api_key || '',
+      hfEndpoint: live.embedding_hf_endpoint || '',
+    };
+  }
+
+  async function fetchHealth(port) {
+    const url = `http://127.0.0.1:${port}/health`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    try {
+      const resp = await fetch(url, { signal: ctrl.signal });
+      if (!resp.ok) return false;
+      const data = await resp.json().catch(() => ({}));
+      return !!data.ok;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function waitForEmbeddingHealthy(port, timeoutMs = EMBEDDING_HEALTH_TIMEOUT_MS) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (embeddingState.status === 'error' || embeddingState.status === 'stopped') {
+        return false;
+      }
+      if (await fetchHealth(port)) return true;
+      await new Promise((r) => setTimeout(r, EMBEDDING_HEALTH_POLL_MS));
+    }
+    return false;
+  }
+
+  async function stopEmbeddingServer() {
+    const child = embeddingChild;
+    embeddingChild = null;
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      embeddingState = {
+        ...embeddingState,
+        status: 'stopped',
+        pid: null,
+        error: null,
+      };
+      return { ok: true, ...embeddingSnapshot() };
+    }
+    try {
+      child.kill('SIGTERM');
+    } catch (e) {
+      console.warn('[dreaming-memory] embedding SIGTERM failed:', e.message);
+    }
+    await new Promise((r) => setTimeout(r, 800));
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch {}
+    }
+    embeddingState = {
+      ...embeddingState,
+      status: 'stopped',
+      pid: null,
+      error: null,
+    };
+    return { ok: true, ...embeddingSnapshot() };
+  }
+
+  async function startEmbeddingServer(overrides = {}) {
+    const live = { ...readConfig(), ...overrides };
+    const settings = resolveEmbeddingSettings(live);
+    if (settings.mode !== 'local') {
+      return {
+        ok: false,
+        error: 'embedding_mode 不是 local，无法启动内置服务',
+        ...embeddingSnapshot(),
+      };
+    }
+
+    // 已在跑且健康
+    if (embeddingChild && embeddingState.status === 'running') {
+      if (await fetchHealth(embeddingState.port)) {
+        return { ok: true, ...embeddingSnapshot() };
+      }
+    }
+    // 重启干净
+    if (embeddingChild) {
+      await stopEmbeddingServer();
+    }
+
+    const pythonExe = venvPython || 'python3';
+    const scriptPath = resolve(PROJECT_ROOT, 'services', 'bge_server.py');
+    if (!existsSync(scriptPath)) {
+      embeddingState = {
+        ...embeddingState,
+        status: 'error',
+        error: `找不到 ${scriptPath}`,
+      };
+      return { ok: false, error: embeddingState.error, ...embeddingSnapshot() };
+    }
+
+    embeddingStderrTail = '';
+    embeddingState = {
+      status: 'starting',
+      port: settings.port,
+      model: settings.model,
+      pid: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+    };
+
+    const env = {
+      ...process.env,
+      BGE_MODEL: settings.model,
+      BGE_HOST: '127.0.0.1',
+      BGE_PORT: String(settings.port),
+    };
+    if (settings.hfEndpoint) {
+      env.HF_ENDPOINT = settings.hfEndpoint;
+    }
+
+    console.log('[dreaming-memory] starting embedding server', settings.model, 'port', settings.port);
+    const child = spawn(pythonExe, [scriptPath], {
+      cwd: PROJECT_ROOT,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    embeddingChild = child;
+    embeddingState.pid = child.pid;
+
+    child.stdout.on('data', (d) => {
+      const text = d.toString();
+      console.log('[dreaming-memory][bge]', text.trim().slice(0, 200));
+    });
+    child.stderr.on('data', (d) => {
+      const text = d.toString();
+      embeddingStderrTail = (embeddingStderrTail + text).slice(-4000);
+      console.warn('[dreaming-memory][bge]', text.trim().slice(0, 300));
+    });
+    child.on('exit', (code, signal) => {
+      if (embeddingChild === child) embeddingChild = null;
+      if (embeddingState.status === 'starting' || embeddingState.status === 'running') {
+        const hint = embeddingStderrTail.includes('sentence_transformers') || embeddingStderrTail.includes('fastapi')
+          ? '缺少 Embedding 依赖：.venv/bin/pip install fastapi uvicorn sentence-transformers'
+          : null;
+        embeddingState = {
+          ...embeddingState,
+          status: 'error',
+          pid: null,
+          error: hint || `embedding 进程退出 code=${code} signal=${signal}`,
+        };
+      } else {
+        embeddingState = { ...embeddingState, status: 'stopped', pid: null };
+      }
+    });
+    child.on('error', (err) => {
+      if (embeddingChild === child) embeddingChild = null;
+      embeddingState = {
+        ...embeddingState,
+        status: 'error',
+        pid: null,
+        error: err.message,
+      };
+    });
+
+    const healthy = await waitForEmbeddingHealthy(settings.port);
+    if (!healthy) {
+      const err = embeddingState.error
+        || (embeddingStderrTail.slice(-500) || '启动超时：模型下载或依赖安装可能较慢');
+      embeddingState = { ...embeddingState, status: 'error', error: err };
+      try { if (embeddingChild === child) await stopEmbeddingServer(); } catch {}
+      return { ok: false, error: err, ...embeddingSnapshot() };
+    }
+
+    embeddingStderrTail = '';
+    embeddingState = {
+      ...embeddingState,
+      status: 'running',
+      error: null,
+      port: settings.port,
+      model: settings.model,
+    };
+    return { ok: true, ...embeddingSnapshot() };
+  }
+
+  async function ensureEmbeddingRunning() {
+    const live = readConfig();
+    const settings = resolveEmbeddingSettings(live);
+    if (settings.mode !== 'local') {
+      return { ok: true, skipped: true, reason: `mode=${settings.mode}` };
+    }
+    if (embeddingState.status === 'running' && await fetchHealth(embeddingState.port)) {
+      return { ok: true, ...embeddingSnapshot() };
+    }
+    return startEmbeddingServer();
+  }
+
+  async function pingEmbedding() {
+    const live = readConfig();
+    const settings = resolveEmbeddingSettings(live);
+    if (settings.mode === 'off') {
+      return { ok: false, error: 'embedding 已关闭' };
+    }
+    const url = `${settings.baseUrl.replace(/\/$/, '')}/embeddings`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (settings.apiKey) headers.Authorization = `Bearer ${settings.apiKey}`;
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: settings.model, input: 'ping' }),
+      });
+      const text = await resp.text();
+      if (!resp.ok) {
+        return { ok: false, error: `HTTP ${resp.status}: ${text.slice(0, 200)}` };
+      }
+      const data = JSON.parse(text);
+      const dim = data?.data?.[0]?.embedding?.length;
+      return { ok: true, dim, model: data.model || settings.model, base_url: settings.baseUrl };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
+
   async function runOnce() {
     // config.yaml 是唯一配置源：UI 保存时同步写它，运行时直接读它。
     const configFile = ensureConfigYaml();
@@ -130,9 +390,21 @@ export function apply(ctx, rawConfig) {
     const pythonExe = venvPython || 'python3';
     if (!venvPython) {
       console.warn('[dreaming-memory] .venv 未找到，回退系统 python3。' +
-        '若报 ModuleNotFoundError，请在插件目录执行：python -m venv .venv && .venv/bin/pip install pyyaml zstandard');
+        '若报 ModuleNotFoundError，请在插件目录执行：python -m venv .venv && .venv/bin/pip install pyyaml zstandard numpy');
     }
     const scriptPath = resolve(PROJECT_ROOT, 'run_from_config.py');
+
+    // local embedding：跑前尽量拉起服务（失败不阻断 pipeline）
+    let embeddingEnsure = null;
+    try {
+      embeddingEnsure = await ensureEmbeddingRunning();
+      if (embeddingEnsure && embeddingEnsure.ok === false) {
+        console.warn('[dreaming-memory] ensure embedding failed:', embeddingEnsure.error);
+      }
+    } catch (e) {
+      embeddingEnsure = { ok: false, error: e.message };
+      console.warn('[dreaming-memory] ensure embedding error:', e.message);
+    }
 
     // 清理上次可能残留的中断信号文件
     const live = readConfig();
@@ -166,13 +438,19 @@ export function apply(ctx, rawConfig) {
         if (stderr) console.warn('[dreaming-memory] ' + stderr.slice(0, 500));
         // stdout 最后一行是结果 JSON
         const lastLine = stdout.trim().split('\n').pop();
-        resolvePromise({ ok, stdout: lastLine, stderr, exitCode: code });
+        resolvePromise({
+          ok, stdout: lastLine, stderr, exitCode: code,
+          embedding_ensure: embeddingEnsure,
+        });
       });
 
       child.on('error', (err) => {
         currentChild = null;
         console.error('[dreaming-memory] failed to spawn python:', err.message);
-        resolvePromise({ ok: false, stdout: '', stderr: err.message, exitCode: -1 });
+        resolvePromise({
+          ok: false, stdout: '', stderr: err.message, exitCode: -1,
+          embedding_ensure: embeddingEnsure,
+        });
       });
     });
   }
@@ -354,7 +632,33 @@ export function apply(ctx, rawConfig) {
       `  budget_limit: ${v('budget_limit', '')}            # 单次 run 费用上限（货币，如 1.0=1 美元）。空=不限\n` +
       `  max_requests_per_run: ${v('max_requests_per_run', '')}   # 单次 run LLM 请求次数上限。空=不限\n` +
       `  input_price_per_1m: ${v('input_price_per_1m', 0.0)}      # 输入 token 单价 / 1M\n` +
-      `  output_price_per_1m: ${v('output_price_per_1m', 0.0)}     # 输出 token 单价 / 1M\n`;
+      `  output_price_per_1m: ${v('output_price_per_1m', 0.0)}     # 输出 token 单价 / 1M\n\n` +
+      '# Embedding / 记忆召回\n' +
+      (() => {
+        const mode = v('embedding_mode', 'off');
+        const enabled = mode !== 'off';
+        const port = v('embedding_local_port', 8765);
+        const localUrl = `http://127.0.0.1:${port}/v1`;
+        const baseUrl = mode === 'local'
+          ? localUrl
+          : v('embedding_base_url', localUrl);
+        const qi = v('embedding_query_instruction', true);
+        const qiVal = qi === false || qi === 'false' || qi === 0 || qi === '0' ? 'false' : 'true';
+        return (
+          'embedding:\n' +
+          `  enabled: ${enabled}\n` +
+          `  mode: ${mode}\n` +
+          `  base_url: ${baseUrl}\n` +
+          `  model: ${v('embedding_model', 'BAAI/bge-small-zh-v1.5')}\n` +
+          `  api_key: "${v('embedding_api_key', '')}"\n` +
+          '  api_key_env: EMBEDDING_API_KEY\n' +
+          '  timeout: 30\n' +
+          '  batch_size: 32\n' +
+          `  query_instruction: ${qiVal}\n` +
+          `  local_port: ${port}\n` +
+          `  hf_endpoint: "${v('embedding_hf_endpoint', '')}"\n`
+        );
+      })();
     writeFileSync(configFile, yaml, { mode: 0o600 });
     console.log('[dreaming-memory] synced config.yaml');
   }
@@ -374,9 +678,11 @@ export function apply(ctx, rawConfig) {
             const parsed = parseFloat(updates[key]);
             // budget_limit / max_requests_per_run 允许空字符串=不限
             next[key] = (updates[key] === '' || updates[key] === null) ? '' : (isNaN(parsed) ? updates[key] : parsed);
-          } else if (['max_tokens', 'timeout', 'max_retries', 'batch_size', 'max_items_per_run', 'max_requests_per_run'].includes(key)) {
+          } else if (['max_tokens', 'timeout', 'max_retries', 'batch_size', 'max_items_per_run', 'max_requests_per_run', 'embedding_local_port'].includes(key)) {
             const parsed = parseInt(updates[key], 10);
             next[key] = (updates[key] === '' || updates[key] === null) ? '' : (isNaN(parsed) ? updates[key] : parsed);
+          } else if (key === 'embedding_query_instruction') {
+            next[key] = updates[key] === true || updates[key] === 'true' || updates[key] === 1 || updates[key] === '1';
           } else {
             next[key] = updates[key];
           }
@@ -421,6 +727,86 @@ export function apply(ctx, rawConfig) {
       },
     }),
     'dreaming-memory: config route'
+  );
+
+  // --- Embedding 状态 / 启停 / 探测 ---
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_EMB_STATUS,
+      methods: ['GET', 'POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          // 进程在但可能已挂：刷新 running 健康态
+          if (embeddingChild && embeddingState.status === 'running') {
+            const ok = await fetchHealth(embeddingState.port);
+            if (!ok) {
+              embeddingState = {
+                ...embeddingState,
+                status: 'error',
+                error: '进程仍在但 /health 不可达',
+              };
+            }
+          }
+          return Response.json({ ok: true, ...embeddingSnapshot() });
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message, ...embeddingSnapshot() });
+        }
+      },
+    }),
+    'dreaming-memory: embedding status route'
+  );
+
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_EMB_START,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (req) => {
+        try {
+          const body = await req.json().catch(() => ({}));
+          const result = await startEmbeddingServer(body || {});
+          return Response.json(result);
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message, ...embeddingSnapshot() });
+        }
+      },
+    }),
+    'dreaming-memory: embedding start route'
+  );
+
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_EMB_STOP,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          const result = await stopEmbeddingServer();
+          return Response.json(result);
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message, ...embeddingSnapshot() });
+        }
+      },
+    }),
+    'dreaming-memory: embedding stop route'
+  );
+
+  ctx.effect(() =>
+    ctx.connection.fetch.register({
+      path: ROUTE_EMB_PING,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async () => {
+        try {
+          const result = await pingEmbedding();
+          return Response.json(result);
+        } catch (e) {
+          return Response.json({ ok: false, error: e.message });
+        }
+      },
+    }),
+    'dreaming-memory: embedding ping route'
   );
 
   // --- pipeline 运行 ---
@@ -726,6 +1112,18 @@ export function apply(ctx, rawConfig) {
             max_requests_per_run: pick('max_requests_per_run', 'budget:') || '',
             input_price_per_1m: num('input_price_per_1m', 'budget:', 0.0),
             output_price_per_1m: num('output_price_per_1m', 'budget:', 0.0),
+            // Embedding
+            embedding_mode: pick('mode', 'embedding:') || 'off',
+            embedding_model: pick('model', 'embedding:') || 'BAAI/bge-small-zh-v1.5',
+            embedding_base_url: pick('base_url', 'embedding:') || '',
+            embedding_api_key: pick('api_key', 'embedding:') || '',
+            embedding_local_port: num('local_port', 'embedding:', 8765),
+            embedding_hf_endpoint: pick('hf_endpoint', 'embedding:') || '',
+            embedding_query_instruction: (() => {
+              const v = pick('query_instruction', 'embedding:');
+              if (v === undefined || v === '') return true;
+              return !(v === 'false' || v === '0');
+            })(),
           };
           return Response.json({ ok: true, config, path: abs });
         } catch (e) {
@@ -736,9 +1134,17 @@ export function apply(ctx, rawConfig) {
     'dreaming-memory: read config file route'
   );
 
-  console.log('[dreaming-memory] host plugin active, routes:', ROUTE_CONFIG, ROUTE_RUN, ROUTE_STOP, ROUTE_PICK, ROUTE_OPEN_STORE, ROUTE_OPEN_CONFIG, ROUTE_READ_CONFIG_FILE, ROUTE_AUDIT, ROUTE_COST);
+  console.log('[dreaming-memory] host plugin active, routes:', ROUTE_CONFIG, ROUTE_RUN, ROUTE_STOP, ROUTE_EMB_STATUS, ROUTE_EMB_START, ROUTE_EMB_STOP, ROUTE_EMB_PING, ROUTE_PICK, ROUTE_OPEN_STORE, ROUTE_OPEN_CONFIG, ROUTE_READ_CONFIG_FILE, ROUTE_AUDIT, ROUTE_COST);
 
   return () => {
     console.log('[dreaming-memory] host plugin unloaded');
+    try {
+      if (embeddingChild) {
+        embeddingChild.kill('SIGTERM');
+        embeddingChild = null;
+      }
+    } catch (e) {
+      console.warn('[dreaming-memory] failed to stop embedding on unload:', e.message);
+    }
   };
 }

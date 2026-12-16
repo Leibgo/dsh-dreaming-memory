@@ -31,10 +31,10 @@ window.__ModuleLoader__.load({
           resultTitle: '运行结果',
           errorTitle: '错误',
           depHintTitle: '缺少 Python 依赖',
-          depHintBody: 'Pipeline 需要 pyyaml 和 zstandard。在插件目录（run_from_config.py 所在目录）执行：',
+          depHintBody: 'Pipeline 需要 pyyaml、zstandard 和 numpy；本地召回另需 fastapi uvicorn sentence-transformers。在插件目录（run_from_config.py 所在目录）执行：',
           // 运行安全
           safetyTitle: '运行安全',
-          safetyDesc: '预算熔断和请求次数上限，run 过程中实时累计，超阈值自动中断，不推进 cursor。',
+          safetyDesc: '预算熔断和请求次数上限，run 过程中实时累计；已完成的批次会推进 cursor，超阈值后停止后续批次。',
           budgetLimit: '费用上限',
           maxRequests: '请求次数上限',
           inputPrice: '输入单价 / 1M token',
@@ -62,9 +62,34 @@ window.__ModuleLoader__.load({
           // Tab 标签
           tabLLM: 'LLM 配置',
           tabRun: '运行',
+          tabRecall: '记忆召回',
           tabSafety: '运行安全',
           tabAudit: '审计日志',
           tabCost: '费用统计',
+          // 记忆召回 / Embedding
+          recallTitle: '记忆召回',
+          recallDesc: '配置长期记忆的语义召回。本地内置可一键启动 BGE；远程可对接任意 OpenAI 兼容 Embedding 服务。',
+          recallMode: '部署方式',
+          recallModeOff: '关闭（仅 importance top-k）',
+          recallModeLocal: '本地内置 BGE',
+          recallModeRemote: '远程 OpenAI 兼容',
+          recallModel: 'Embedding 模型',
+          recallModelCustom: '自定义…',
+          recallBaseUrl: 'Embedding API 端点',
+          recallApiKey: 'Embedding API Key',
+          recallPort: '本地端口',
+          recallHfEndpoint: 'HF 镜像（可选）',
+          recallQueryInstr: 'BGE query 指令前缀',
+          recallStart: '启动服务',
+          recallStop: '停止服务',
+          recallPing: '检测连通',
+          recallStarting: '启动中…',
+          recallStatusStopped: '未启动',
+          recallStatusStarting: '启动中',
+          recallStatusRunning: '运行中',
+          recallStatusError: '失败',
+          recallDepHint: '本地模式需安装：.venv/bin/pip install fastapi uvicorn sentence-transformers',
+          recallSaveHint: '改完部署方式或模型后请先保存，再启动。',
           // 运行中的记忆流动动画
           flowing: '记忆正在流动…',
           issueHint: '遇到问题，欢迎提issue：',
@@ -82,9 +107,9 @@ window.__ModuleLoader__.load({
           resultTitle: 'Result',
           errorTitle: 'Error',
           depHintTitle: 'Missing Python dependency',
-          depHintBody: 'Pipeline needs pyyaml and zstandard. Run this in the plugin directory (where run_from_config.py lives):',
+          depHintBody: 'Pipeline needs pyyaml, zstandard, and numpy; local recall also needs fastapi uvicorn sentence-transformers. Run this in the plugin directory (where run_from_config.py lives):',
           safetyTitle: 'Run Safety',
-          safetyDesc: 'Budget limit and max requests per run. Tripped mid-run aborts without advancing cursor.',
+          safetyDesc: 'Budget limit and max requests per run. Completed batches advance the cursor before the run stops.',
           budgetLimit: 'Budget Limit',
           maxRequests: 'Max Requests / Run',
           inputPrice: 'Input Price / 1M tokens',
@@ -110,9 +135,33 @@ window.__ModuleLoader__.load({
           // Tab labels
           tabLLM: 'LLM Config',
           tabRun: 'Run',
+          tabRecall: 'Recall',
           tabSafety: 'Safety',
           tabAudit: 'Audit Log',
           tabCost: 'Cost Stats',
+          recallTitle: 'Memory Recall',
+          recallDesc: 'Configure semantic recall. Local mode starts bundled BGE; remote points to any OpenAI-compatible embedding API.',
+          recallMode: 'Deployment',
+          recallModeOff: 'Off (importance top-k only)',
+          recallModeLocal: 'Local bundled BGE',
+          recallModeRemote: 'Remote OpenAI-compatible',
+          recallModel: 'Embedding model',
+          recallModelCustom: 'Custom…',
+          recallBaseUrl: 'Embedding API base URL',
+          recallApiKey: 'Embedding API Key',
+          recallPort: 'Local port',
+          recallHfEndpoint: 'HF mirror (optional)',
+          recallQueryInstr: 'BGE query instruction prefix',
+          recallStart: 'Start server',
+          recallStop: 'Stop server',
+          recallPing: 'Test connection',
+          recallStarting: 'Starting…',
+          recallStatusStopped: 'Stopped',
+          recallStatusStarting: 'Starting',
+          recallStatusRunning: 'Running',
+          recallStatusError: 'Error',
+          recallDepHint: 'Local mode needs: .venv/bin/pip install fastapi uvicorn sentence-transformers',
+          recallSaveHint: 'Save config after changing mode/model, then start.',
           flowing: 'Memories are flowing…',
           issueHint: 'Run into a problem? Open an issue: ',
         };
@@ -530,8 +579,12 @@ window.__ModuleLoader__.load({
       const [auditLoading, setAuditLoading] = React.useState(false);
       const [costStats, setCostStats] = React.useState(null); // 费用统计
       const [costLoading, setCostLoading] = React.useState(false);
-      const [activeTab, setActiveTab] = React.useState('run'); // 当前激活的 Tab：run / llm / safety / audit / cost
+      const [activeTab, setActiveTab] = React.useState('run'); // run / llm / recall / safety / audit / cost
       const [elapsed, setElapsed] = React.useState(0); // 本轮运行已用秒数
+      const [embStatus, setEmbStatus] = React.useState(null); // embedding 服务状态
+      const [embBusy, setEmbBusy] = React.useState(false); // 启停/探测进行中
+      const [embMsg, setEmbMsg] = React.useState(null); // { ok, text }
+      const [embModelPreset, setEmbModelPreset] = React.useState('BAAI/bge-small-zh-v1.5');
 
       // 运行中计时，供动画面板显示耗时
       React.useEffect(() => {
@@ -599,7 +652,12 @@ window.__ModuleLoader__.load({
           // 熔断/中断/报错时 pipeline 以非零退出，但 stdout 仍带 llm_calls/tokens/cost。
           if (res.stdout) {
             try {
-              setResult(JSON.parse(res.stdout));
+              const parsed = JSON.parse(res.stdout);
+              if (res.embedding_ensure && res.embedding_ensure.ok === false) {
+                parsed.embedding_warning = res.embedding_ensure.error
+                  || (ZH ? '语义索引未更新（Embedding 未就绪）' : 'Semantic index skipped (embedding not ready)');
+              }
+              setResult(parsed);
             } catch {
               setResult(res);
             }
@@ -673,6 +731,106 @@ window.__ModuleLoader__.load({
         if (activeTab === 'audit') loadAudit();
         else if (activeTab === 'cost') loadCost();
       }, [activeTab, result]);
+
+      // 配置加载后同步模型预设下拉
+      React.useEffect(() => {
+        const m = draft.embedding_model || 'BAAI/bge-small-zh-v1.5';
+        const presets = ['BAAI/bge-small-zh-v1.5', 'BAAI/bge-base-zh-v1.5'];
+        setEmbModelPreset(presets.includes(m) ? m : 'custom');
+      }, [draft.embedding_model]);
+
+      async function refreshEmbStatus() {
+        try {
+          const resp = await fetch('/api/dreaming-embedding-status');
+          const res = await safeJson(resp);
+          if (res.ok !== false) setEmbStatus(res);
+        } catch {}
+      }
+
+      React.useEffect(() => {
+        if (activeTab !== 'recall') return undefined;
+        refreshEmbStatus();
+        const timer = setInterval(refreshEmbStatus, 2500);
+        return () => clearInterval(timer);
+      }, [activeTab]);
+
+      async function startEmbedding() {
+        setEmbBusy(true);
+        setEmbMsg(null);
+        try {
+          // 启动前先保存当前 draft，保证 Host 读到最新 mode/model/port
+          await saveConfig();
+          const resp = await fetch('/api/dreaming-embedding-start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              embedding_mode: draft.embedding_mode || 'local',
+              embedding_model: draft.embedding_model,
+              embedding_local_port: draft.embedding_local_port,
+              embedding_hf_endpoint: draft.embedding_hf_endpoint,
+            }),
+          });
+          const res = await safeJson(resp);
+          setEmbStatus(res);
+          if (res.ok) {
+            setEmbMsg({ ok: true, text: ZH ? '服务已启动' : 'Server started' });
+          } else {
+            setEmbMsg({
+              ok: false,
+              text: res.error || (ZH ? '启动失败' : 'Start failed'),
+            });
+          }
+        } catch (e) {
+          setEmbMsg({ ok: false, text: e.message || String(e) });
+        } finally {
+          setEmbBusy(false);
+          refreshEmbStatus();
+        }
+      }
+
+      async function stopEmbedding() {
+        setEmbBusy(true);
+        setEmbMsg(null);
+        try {
+          const resp = await fetch('/api/dreaming-embedding-stop', { method: 'POST' });
+          const res = await safeJson(resp);
+          setEmbStatus(res);
+          setEmbMsg({
+            ok: !!res.ok,
+            text: res.ok
+              ? (ZH ? '已停止' : 'Stopped')
+              : (res.error || (ZH ? '停止失败' : 'Stop failed')),
+          });
+        } catch (e) {
+          setEmbMsg({ ok: false, text: e.message || String(e) });
+        } finally {
+          setEmbBusy(false);
+        }
+      }
+
+      async function pingEmbedding() {
+        setEmbBusy(true);
+        setEmbMsg(null);
+        try {
+          await saveConfig();
+          const resp = await fetch('/api/dreaming-embedding-ping', { method: 'POST' });
+          const res = await safeJson(resp);
+          if (res.ok) {
+            setEmbMsg({
+              ok: true,
+              text: ZH
+                ? `连通成功 · dim=${res.dim || '?'} · ${res.model || ''}`
+                : `OK · dim=${res.dim || '?'} · ${res.model || ''}`,
+            });
+          } else {
+            setEmbMsg({ ok: false, text: res.error || (ZH ? '连通失败' : 'Ping failed') });
+          }
+        } catch (e) {
+          setEmbMsg({ ok: false, text: e.message || String(e) });
+        } finally {
+          setEmbBusy(false);
+        }
+      }
 
       const cardStyle = {
         border: '0.5px solid var(--dsw-alias-settings-card-stroke)',
@@ -990,6 +1148,7 @@ window.__ModuleLoader__.load({
       const TABS = [
         { id: 'run', label: t.tabRun },
         { id: 'llm', label: t.tabLLM },
+        { id: 'recall', label: t.tabRecall },
         { id: 'safety', label: t.tabSafety },
         { id: 'audit', label: t.tabAudit },
         { id: 'cost', label: t.tabCost },
@@ -1299,8 +1458,8 @@ window.__ModuleLoader__.load({
                 whiteSpace: 'pre-wrap', wordBreak: 'break-word',
               },
             }, ZH
-              ? 'cd <插件目录>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <插件目录>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'
-              : 'cd <plugin dir>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard\n\n# Windows PowerShell:\ncd <plugin dir>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard'),
+              ? 'cd <插件目录>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard numpy\n.venv/bin/pip install fastapi uvicorn sentence-transformers\n\n# Windows PowerShell:\ncd <插件目录>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard numpy\n.venv\\Scripts\\pip install fastapi uvicorn sentence-transformers'
+              : 'cd <plugin dir>\npython3.11 -m venv .venv\n.venv/bin/pip install pyyaml zstandard numpy\n.venv/bin/pip install fastapi uvicorn sentence-transformers\n\n# Windows PowerShell:\ncd <plugin dir>\npy -3.11 -m venv .venv\n.venv\\Scripts\\pip install pyyaml zstandard numpy\n.venv\\Scripts\\pip install fastapi uvicorn sentence-transformers'),
           ]),
 
           // 错误
@@ -1322,6 +1481,282 @@ window.__ModuleLoader__.load({
               style: { fontSize: '13px', lineHeight: '18px',
                 color: 'var(--dsw-alias-label-primary)' },
             }, error),
+          ]),
+        ]);
+      }
+
+      function renderRecallTab() {
+        const mode = draft.embedding_mode || 'off';
+        const st = embStatus?.status || 'stopped';
+        const statusLabel = ({
+          stopped: t.recallStatusStopped,
+          starting: t.recallStatusStarting,
+          running: t.recallStatusRunning,
+          error: t.recallStatusError,
+        })[st] || st;
+        const statusColor = ({
+          stopped: 'var(--dsw-alias-label-tertiary)',
+          starting: 'var(--dsw-alias-state-warning-primary, #c9a227)',
+          running: 'var(--dsw-alias-state-success-primary)',
+          error: 'var(--dsw-alias-state-error-primary)',
+        })[st] || 'var(--dsw-alias-label-tertiary)';
+
+        const selectStyle = {
+          ...inputStyle,
+          appearance: 'none',
+          WebkitAppearance: 'none',
+          backgroundImage: 'none',
+          cursor: 'pointer',
+        };
+
+        function fieldBlock(key, label, child) {
+          return h('div', {
+            key,
+            style: { ...fieldRowStyle, gridColumn: 'span 2' },
+          }, [
+            h('label', {
+              key: 'label',
+              style: labelStyle,
+            }, label),
+            child,
+          ]);
+        }
+
+        return h(React.Fragment, { key: 'recall-tab' }, [
+          h('div', { key: 'recall-card', style: cardStyle }, [
+            h('div', {
+              key: 'recall-title',
+              style: { fontSize: '14px', fontWeight: 500, marginBottom: '4px',
+                color: 'var(--dsw-alias-label-primary)' },
+            }, t.recallTitle),
+            h('p', {
+              key: 'recall-desc',
+              style: { margin: '0 0 12px', fontSize: '12px',
+                color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' },
+            }, t.recallDesc),
+
+            // 状态条
+            h('div', {
+              key: 'status-bar',
+              style: {
+                display: 'flex', alignItems: 'center', gap: '8px',
+                marginBottom: '16px', padding: '10px 12px',
+                borderRadius: 'var(--dsw-radius-m, 8px)',
+                background: 'var(--dsw-alias-bg-secondary, rgba(127,127,127,0.08))',
+                fontSize: '13px',
+              },
+            }, [
+              h('span', {
+                key: 'dot',
+                style: {
+                  width: '8px', height: '8px', borderRadius: '50%',
+                  background: statusColor, flex: 'none',
+                },
+              }),
+              h('span', {
+                key: 'label',
+                style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 },
+              }, statusLabel),
+              embStatus?.port && h('span', {
+                key: 'port',
+                style: { color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' },
+              }, `· :${embStatus.port}`),
+              embStatus?.model && h('span', {
+                key: 'model',
+                style: {
+                  color: 'var(--dsw-alias-label-tertiary)', fontSize: '12px',
+                  overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                },
+              }, embStatus.model),
+            ]),
+
+            // 仅失败时展示错误/日志；启动成功不刷 INFO
+            st === 'error' && (embStatus?.error || embStatus?.stderr_tail) && h('pre', {
+              key: 'emb-error',
+              style: {
+                margin: '0 0 12px', padding: '10px 12px',
+                fontSize: '11px', lineHeight: '16px',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                color: 'var(--dsw-alias-state-error-primary)',
+                background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 8%, transparent)',
+                borderRadius: 'var(--dsw-radius-m, 8px)',
+                maxHeight: '120px', overflow: 'auto',
+              },
+            }, embStatus.error || embStatus.stderr_tail),
+
+            h('div', {
+              key: 'recall-grid',
+              style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' },
+            }, [
+              fieldBlock('mode', t.recallMode, h('select', {
+                key: 'mode-select',
+                value: mode,
+                style: selectStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_mode: e.target.value }));
+                },
+              }, [
+                h('option', { key: 'off', value: 'off' }, t.recallModeOff),
+                h('option', { key: 'local', value: 'local' }, t.recallModeLocal),
+                h('option', { key: 'remote', value: 'remote' }, t.recallModeRemote),
+              ])),
+
+              mode !== 'off' && fieldBlock('model-preset', t.recallModel, h('select', {
+                key: 'model-select',
+                value: embModelPreset,
+                style: selectStyle,
+                onChange(e) {
+                  const v = e.target.value;
+                  setEmbModelPreset(v);
+                  if (v !== 'custom') {
+                    setDraft(d => ({ ...d, embedding_model: v }));
+                  }
+                },
+              }, [
+                h('option', { key: 'small', value: 'BAAI/bge-small-zh-v1.5' }, 'BAAI/bge-small-zh-v1.5'),
+                h('option', { key: 'base', value: 'BAAI/bge-base-zh-v1.5' }, 'BAAI/bge-base-zh-v1.5'),
+                h('option', { key: 'custom', value: 'custom' }, t.recallModelCustom),
+              ])),
+
+              mode !== 'off' && embModelPreset === 'custom' && fieldBlock('model-custom', t.recallModel, h('input', {
+                key: 'model-input',
+                type: 'text',
+                value: draft.embedding_model ?? '',
+                placeholder: 'BAAI/bge-small-zh-v1.5',
+                style: inputStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_model: e.target.value }));
+                },
+              })),
+
+              mode === 'remote' && fieldBlock('base-url', t.recallBaseUrl, h('input', {
+                key: 'base-url-input',
+                type: 'text',
+                value: draft.embedding_base_url ?? '',
+                placeholder: 'http://127.0.0.1:8080/v1',
+                style: inputStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_base_url: e.target.value }));
+                },
+              })),
+
+              mode === 'remote' && fieldBlock('api-key', t.recallApiKey, h('input', {
+                key: 'api-key-input',
+                type: 'password',
+                value: draft.embedding_api_key ?? '',
+                placeholder: ZH ? '可留空' : 'optional',
+                style: inputStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_api_key: e.target.value }));
+                },
+              })),
+
+              mode === 'local' && fieldBlock('port', t.recallPort, h('input', {
+                key: 'port-input',
+                type: 'number',
+                value: draft.embedding_local_port ?? 8765,
+                style: inputStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_local_port: e.target.value }));
+                },
+              })),
+
+              mode === 'local' && fieldBlock('hf', t.recallHfEndpoint, h('input', {
+                key: 'hf-input',
+                type: 'text',
+                value: draft.embedding_hf_endpoint ?? '',
+                placeholder: 'https://hf-mirror.com',
+                style: inputStyle,
+                onChange(e) {
+                  setDraft(d => ({ ...d, embedding_hf_endpoint: e.target.value }));
+                },
+              })),
+
+              mode !== 'off' && fieldBlock('qi', t.recallQueryInstr, h('label', {
+                key: 'qi-label',
+                style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px',
+                  color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' },
+              }, [
+                h('input', {
+                  key: 'qi-check',
+                  type: 'checkbox',
+                  checked: draft.embedding_query_instruction !== false,
+                  onChange(e) {
+                    setDraft(d => ({ ...d, embedding_query_instruction: e.target.checked }));
+                  },
+                }),
+                h('span', { key: 'qi-text' }, ZH ? '启用（BGE-zh 推荐）' : 'Enabled (recommended for BGE-zh)'),
+              ])),
+            ]),
+
+            mode === 'local' && h('p', {
+              key: 'dep-hint',
+              style: { margin: '12px 0 0', fontSize: '11px',
+                color: 'var(--dsw-alias-label-tertiary)', lineHeight: '16px' },
+            }, t.recallDepHint),
+
+            h('p', {
+              key: 'save-hint',
+              style: { margin: '8px 0 0', fontSize: '11px',
+                color: 'var(--dsw-alias-label-tertiary)' },
+            }, t.recallSaveHint),
+
+            h('div', {
+              key: 'recall-actions',
+              style: { display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', marginTop: '16px' },
+            }, [
+              h('button', {
+                key: 'save',
+                onClick: saveConfig,
+                disabled: saving || embBusy,
+                style: {
+                  ...btnBase,
+                  background: saving ? 'color-mix(in srgb, #2b2b2b 50%, transparent)' : '#2b2b2b',
+                  color: '#fff',
+                  cursor: saving || embBusy ? 'default' : 'pointer',
+                },
+              }, saving ? (ZH ? '保存中…' : 'Saving…') : (ZH ? '保存配置' : 'Save')),
+
+              mode === 'local' && h('button', {
+                key: 'start',
+                onClick: startEmbedding,
+                disabled: embBusy || st === 'starting' || st === 'running',
+                style: {
+                  ...btnBase,
+                  background: 'var(--dsw-alias-state-business-primary, #3b82f6)',
+                  color: '#fff',
+                  cursor: embBusy || st === 'running' ? 'default' : 'pointer',
+                  opacity: embBusy || st === 'running' ? 0.6 : 1,
+                },
+              }, st === 'starting' ? t.recallStarting : t.recallStart),
+
+              mode === 'local' && h('button', {
+                key: 'stop',
+                onClick: stopEmbedding,
+                disabled: embBusy || st === 'stopped',
+                style: {
+                  ...ghostBtnStyle,
+                  opacity: embBusy || st === 'stopped' ? 0.5 : 1,
+                },
+              }, t.recallStop),
+
+              mode !== 'off' && h('button', {
+                key: 'ping',
+                onClick: pingEmbedding,
+                disabled: embBusy,
+                style: ghostBtnStyle,
+              }, t.recallPing),
+
+              (embMsg || saveMsg) && h('span', {
+                key: 'msg',
+                style: {
+                  fontSize: '13px',
+                  color: (embMsg || saveMsg).ok
+                    ? 'var(--dsw-alias-state-success-primary)'
+                    : 'var(--dsw-alias-state-error-primary)',
+                },
+              }, (embMsg || saveMsg).text),
+            ]),
           ]),
         ]);
       }
@@ -1714,6 +2149,7 @@ window.__ModuleLoader__.load({
           // 活跃 Tab 的内容
           activeTab === 'run' && renderRunTab(),
           activeTab === 'llm' && renderLLMConfigTab(),
+          activeTab === 'recall' && renderRecallTab(),
           activeTab === 'safety' && renderSafetyTab(),
           activeTab === 'audit' && renderAuditTab(),
           activeTab === 'cost' && renderCostTab(),
@@ -1744,6 +2180,9 @@ window.__ModuleLoader__.load({
       }
       if (r.aborted_reason) {
         lines.push(`aborted: ${r.aborted_reason}`);
+      }
+      if (r.embedding_warning) {
+        lines.push(`embedding: ${r.embedding_warning}`);
       }
       if (r.errors && r.errors.length) {
         lines.push('', 'errors:');

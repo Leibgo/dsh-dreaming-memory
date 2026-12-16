@@ -9,8 +9,8 @@
   session 处理完 → evaluator 过期/降权
 
 运行安全：
-  - 中断信号：批次边界检查 InterruptSignal，触发后不推进 cursor，停。
-  - 预算熔断：批次边界检查 BudgetTracker，费用/请求次数超阈值即停。
+  - 中断信号：已完成批次先推进 cursor，再在批次边界检查 InterruptSignal，触发后停。
+  - 预算熔断：已完成批次先推进 cursor，再检查 BudgetTracker，费用/请求次数超阈值即停。
   - 审计日志：run 开始创建记录，结束写入 audit.jsonl。
 """
 
@@ -89,7 +89,7 @@ class DreamingPipeline:
     逐 session 逐 batch 处理。每批抽完立刻写 index.json + 推进 cursor。
     中断后重跑只处理未完成的 session/batch，已写的记忆不丢。
 
-    运行安全：批次边界检查中断信号 + 预算熔断，触发后停止推进 cursor。
+    运行安全：已完成批次先推进 cursor，再检查中断信号 + 预算熔断，触发后停止后续批次。
     """
 
     def __init__(
@@ -101,6 +101,7 @@ class DreamingPipeline:
         interrupt: InterruptSignal | None = None,
         budget: BudgetTracker | None = None,
         audit: AuditLogger | None = None,
+        index_sync=None,
     ):
         self.adapter = adapter
         self.reader = IncrementalReader(adapter)
@@ -110,6 +111,7 @@ class DreamingPipeline:
         self.interrupt = interrupt
         self.budget = budget
         self.audit = audit
+        self.index_sync = index_sync
         # 记录上一批结束时 extractor 的累计值，用于算增量同步给 budget tracker
         self._last_usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         self._last_call_count: int = 0
@@ -119,7 +121,8 @@ class DreamingPipeline:
 
         逐 session 处理：读增量消息 → 分批抽取 → 每批写 index.json + 推进 cursor。
 
-        中断信号或预算熔断触发后，已写入的 memory 保留，未处理的不推进 cursor。
+        中断信号或预算熔断触发后，已完成批次的 memory 和 cursor 都保留，
+        后续未处理的批次不推进 cursor。
         LLM 重试耗尽等致命错误终止整个 run，下次重跑从断点继续。
         """
         result = RunResult()
@@ -183,6 +186,9 @@ class DreamingPipeline:
             except Exception:
                 pass
 
+        # 派生检索索引同步（失败不阻断）
+        self._sync_retrieval_indexes()
+
         # 汇总 token / 费用统计
         self._collect_usage(result)
 
@@ -196,10 +202,9 @@ class DreamingPipeline:
     def _process_session(self, session: SessionRef, result: RunResult) -> None:
         """处理单个 session：读增量消息，分批抽取，每批写 + 推进 cursor。
 
-        每批处理完在批次边界检查中断信号和预算熔断：
-        - 中断：不推进当前批次 cursor，抛 _AbortRun 终止 run。
-        - 熔断：同上。
-        LLM 调用失败（重试耗尽）从 extractor 冒泡，这里捕获后终止 run。
+        每批写完先推进 cursor，再在批次边界检查中断信号和预算熔断：
+        - 中断/熔断：当前批次已提交，抛 _AbortRun 终止 run，后续批次不再处理。
+        LLM 调用失败（重试耗尽）从 extractor 冒泡，此时未推进该批 cursor。
         """
         cursor = self.adapter.get_cursor(session)
         messages = self.adapter.read_messages(session, cursor)
@@ -230,10 +235,13 @@ class DreamingPipeline:
                 if batch_memories:
                     self._write_batch(batch_memories, result)
 
+                # 这一批已经完整处理并写入，先推进 cursor。
+                # 之后触发的停止只影响后续批次，不会再回退已提交的批次。
+                self._advance_cursor(session, batch_msgs)
+
                 # 批次边界检查中断信号
                 if self.interrupt and self.interrupt.check():
                     reason = self.interrupt.reason()
-                    # 不推进当前批次的 cursor
                     raise _AbortRun(f"interrupted: {reason}")
 
                 # 批次边界检查预算熔断
@@ -241,9 +249,6 @@ class DreamingPipeline:
                     tripped, trip_reason = self.budget.check()
                     if tripped:
                         raise _AbortRun(trip_reason)
-
-                # 每批处理完推进 cursor（用这批最后一条消息的 seq）
-                self._advance_cursor(session, batch_msgs)
         except _AbortRun:
             raise
         except Exception as e:
@@ -260,6 +265,16 @@ class DreamingPipeline:
 
         # session 处理完，渲染一次 memory.md
         self.writer.render_markdown()
+
+    def _sync_retrieval_indexes(self) -> None:
+        """同步向量/BM25 派生索引；失败只打日志。"""
+        if not self.index_sync:
+            return
+        try:
+            memories = list(self.writer.load_index().values())
+            self.index_sync.sync(memories)
+        except Exception as e:
+            log.warning("retrieval index sync failed: %s", e)
 
     def _record_batch_usage(self) -> None:
         """把这批 LLM 调用的 token usage 增量同步到 budget tracker。

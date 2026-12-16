@@ -53,12 +53,14 @@ def _build_prompt(messages: list[Message]) -> str:
 - fact: 客观事实（如"服务器 IP 是 10.0.0.1"、"项目用 Python 3.11"）
 
 规则：
+- 每批最多抽取 1 条最值得长期记忆的信息；有多个候选时保留最重要的那条。
+- 如果本批没有值得长期记忆的信息，输出空数组 []。
 - 闲聊、问候、客套不抽。
 - 同一信息只抽一条，合并到最具体的 type。
 - content 用简洁陈述句，不含密钥密码（已脱敏）。
 - confidence: 0.0-1.0，用户显式说的高，推断的低。
 
-输出格式：JSON 数组，每个元素：
+输出格式：JSON 数组（0 或 1 个元素），元素结构：
 {{"type": "类型", "content": "陈述句", "confidence": 0.0, "tags": ["可选标签"]}}
 
 只输出 JSON 数组，不要 markdown fence，不要解释。
@@ -75,7 +77,7 @@ class ExtractionError(Exception):
 class Extractor:
     """调模型抽取 memory，校验 schema 后打分。
 
-    分批策略：messages 按 batch_size 分批，每批独立抽取，
+    分批策略：messages 按 batch_size 分批，每批独立抽取并最多保留一条最重要的记忆，
     批次间不去重（deduper 在 pipeline 层统一跑）。
     """
 
@@ -135,6 +137,17 @@ class Extractor:
                 mem = self._build_memory(it, session_id, batch)
                 if mem is not None:
                     memories.append(mem)
+            # 每批最多产出一条：模型多返回时保留 importance 最高的那条。
+            # 这样请求次数与记忆条数基本对应，避免一批里灌进很多条。
+            if len(memories) > 1:
+                kept = max(memories, key=lambda m: (m.importance, m.confidence))
+                log.info(
+                    "batch %d: keep 1 of %d memories (importance=%.3f)",
+                    i // self.batch_size,
+                    len(memories),
+                    kept.importance,
+                )
+                memories = [kept]
             yield memories, batch
 
     def _extract_batch(self, batch: list[Message]) -> list[dict]:

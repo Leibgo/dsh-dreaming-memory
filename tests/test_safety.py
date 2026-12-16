@@ -1,10 +1,10 @@
 """运行安全测试：中断信号、预算熔断、审计日志、费用统计。
 
 覆盖四个功能：
-1. 中断按钮：InterruptSignal 文件信号，pipeline 批次边界检查后停止，cursor 不推进。
+1. 中断按钮：InterruptSignal 文件信号，pipeline 批次边界检查后停止，已完成批次推进 cursor。
 2. 审计日志：每次 run 写 audit.jsonl，含 token/费用/耗时/状态，可按状态过滤查询。
 3. 费用统计：从 LLM usage 累计 token，按单价算费用，RunResult 暴露。
-4. 熔断机制：budget_limit / max_requests_per_run 超阈值即中断，不推进 cursor。
+4. 熔断机制：budget_limit / max_requests_per_run 超阈值即中断，已完成批次推进 cursor。
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def test_interrupt_signal_file(tmp_path):
 
 
 def test_pipeline_interrupt_stops_at_batch_boundary(tmp_path):
-    """中断信号在批次边界触发：已写入的批次保留，未处理的不推进 cursor。
+    """中断信号在批次边界触发：已完成批次保留并推进 cursor，后续未处理批次不推进。
 
     构造 3 个 session 各 1 条消息（batch_size=1，每个 session 一批）。
     第一个 session 处理完后写中断信号，第二个 session 不应处理。
@@ -119,10 +119,10 @@ def test_pipeline_interrupt_stops_at_batch_boundary(tmp_path):
     assert "interrupted" in result.aborted_reason
     # 只处理了 1 个 session（第一个 session 的第一批 LLM 调用后中断信号触发）
     assert result.sessions_read == 1
-    # 中断时当前批次 cursor 不推进，下次重跑会重新处理这批消息
-    assert len(adapter.cursor_history) == 0
+    # 第一个 session 的批次已完成：cursor 推进，后续 session 不受影响
+    assert adapter.cursor_history == ["s1:1"]
+    assert adapter.cursors["s1"] == "1"
     # s2/s3 的 cursor 没推进
-    assert adapter.cursors["s1"] is None
     assert adapter.cursors["s2"] is None
     assert adapter.cursors["s3"] is None
 
@@ -226,7 +226,7 @@ def test_budget_not_tripped_under_limit():
 
 
 def test_pipeline_budget_trips_mid_run(tmp_path):
-    """pipeline 运行中预算熔断：停止推进 cursor，保留已写入 memory。"""
+    """pipeline 运行中预算熔断：已完成批次推进 cursor，保留已写入 memory。"""
     sessions = {
         "s1": _msgs("s1", 5),
         "s2": _msgs("s2", 5),
@@ -250,8 +250,56 @@ def test_pipeline_budget_trips_mid_run(tmp_path):
     assert "max_requests_per_run" in result.aborted_reason
     # 只处理了第一个 session 的第一批
     assert result.sessions_read == 1
-    # s2 cursor 没推进
+    # 已完成的第一批推进 cursor 到这批最后一条消息，s2 cursor 没推进
+    assert adapter.cursors["s1"] == "5"
     assert adapter.cursors["s2"] is None
+
+
+def test_pipeline_budget_cursor_matches_last_committed_batch(tmp_path):
+    """第 N 批写入的记忆，cursor 必须推进到该批最后一条消息，下一轮不重复处理。"""
+    from core.llm_client import LLMResponse
+
+    class CountingMock:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, prompt):
+            self.calls += 1
+            text = f'[{{"type": "fact", "content": "记忆 {self.calls}", "confidence": 0.8}}]'
+            return LLMResponse(
+                text=text,
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            )
+
+    adapter = FakeAdapter({"s1": _msgs("s1", 6)})
+    writer = MemoryWriter(str(tmp_path))
+    pipe = DreamingPipeline(
+        adapter,
+        Extractor(CountingMock(), batch_size=2),
+        writer,
+        budget=BudgetTracker(BudgetConfig(max_requests_per_run=3)),
+        audit=AuditLogger(str(tmp_path)),
+    )
+    result = pipe.run()
+
+    assert result.batches_processed == 3
+    assert result.aborted_reason is not None
+    assert "max_requests_per_run" in result.aborted_reason
+    # 第 3 批（m5,m6）已写入，cursor 必须到 6
+    assert adapter.cursors["s1"] == "6"
+    with (tmp_path / "index.json").open() as f:
+        arr = json.load(f)
+    assert any(m["source_refs"] == ["s1:m5", "s1:m6"] for m in arr)
+
+    # 下一轮不再重复读取已提交的批次
+    pip2 = DreamingPipeline(
+        adapter,
+        Extractor(CountingMock(), batch_size=2),
+        writer,
+        budget=BudgetTracker(BudgetConfig(max_requests_per_run=3)),
+    )
+    result2 = pip2.run()
+    assert result2.messages_read == 0
 
 
 # ========== 审计日志 ==========

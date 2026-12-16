@@ -15,11 +15,13 @@ import yaml
 from adapters.deepseek_harness import DeepSeekHarnessAdapter
 from core.extractor import Extractor, MockLLMClient
 from core.llm_client import LLMConfig, OpenAICompatibleClient
+from core.embedding_client import EmbeddingConfig, OpenAICompatibleEmbedder
 from core.pipeline import DreamingPipeline
 from core.writer import MemoryWriter
 from core.interrupt import InterruptSignal
 from core.budget import BudgetConfig, BudgetTracker
 from core.audit import AuditLogger
+from core.index_sync import IndexSync
 
 
 @dataclass
@@ -34,6 +36,7 @@ class Config:
     scheduler: dict = field(default_factory=dict)
     injection: dict = field(default_factory=dict)
     budget: dict = field(default_factory=dict)
+    embedding: dict = field(default_factory=dict)
 
     @classmethod
     def from_yaml(cls, path: str) -> "Config":
@@ -95,6 +98,19 @@ def build_extractor(config: Config) -> Extractor:
     )
 
 
+def build_embedder(config: Config) -> OpenAICompatibleEmbedder | None:
+    """构建 Embedding 客户端。
+
+    未配置 embedding 段、mode=off、或 enabled=false 时返回 None。
+    """
+    if not config.embedding:
+        return None
+    emb_cfg = EmbeddingConfig.from_dict(config.embedding)
+    if not emb_cfg.enabled or emb_cfg.mode == "off":
+        return None
+    return OpenAICompatibleEmbedder(emb_cfg)
+
+
 def build_pipeline(config: Config) -> DreamingPipeline:
     """从配置构建完整 pipeline。
 
@@ -102,6 +118,7 @@ def build_pipeline(config: Config) -> DreamingPipeline:
     - InterruptSignal：<store_path>/.interrupt 文件信号
     - BudgetTracker：从 budget 配置构建，费用 + 请求次数上限
     - AuditLogger：<store_path>/audit.jsonl
+    - IndexSync：写完后同步向量/BM25 派生索引
     """
     adapter = build_adapter(config)
     extractor = build_extractor(config)
@@ -117,6 +134,10 @@ def build_pipeline(config: Config) -> DreamingPipeline:
     # 审计日志
     audit = AuditLogger(config.store_path)
 
+    # 派生检索索引同步（embedding 不可用时仍同步 BM25）
+    embedder = build_embedder(config)
+    index_sync = IndexSync(config.store_path, embedder=embedder)
+
     return DreamingPipeline(
         adapter=adapter,
         extractor=extractor,
@@ -125,6 +146,7 @@ def build_pipeline(config: Config) -> DreamingPipeline:
         interrupt=interrupt,
         budget=budget,
         audit=audit,
+        index_sync=index_sync,
     )
 
 

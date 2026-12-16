@@ -26,7 +26,8 @@ def test_extract_parses_json_array():
     ext = Extractor(MockLLMClient(response))
     msgs = [_msg("user", "我喜欢用 tabs，项目用 Python 3.11")]
     memories = ext.extract(msgs)
-    assert len(memories) == 2
+    # 单批最多保留一条，user_preference(0.79) 高于 fact(0.48)
+    assert len(memories) == 1
     assert memories[0].type == "user_preference"
     assert "tabs" in memories[0].content
     assert memories[0].confidence == 0.9
@@ -72,10 +73,9 @@ def test_extract_fixes_confidence_out_of_range():
     ]'''
     ext = Extractor(MockLLMClient(response))
     memories = ext.extract([_msg("user", "test")])
-    assert len(memories) == 2
-    # confidence 越界被修正为 0.5
+    # 单批只保留一条，被修正后的 confidence 应为 0.5
+    assert len(memories) == 1
     assert memories[0].confidence == 0.5
-    assert memories[1].confidence == 0.5
 
 
 def test_extract_stable_id():
@@ -88,13 +88,38 @@ def test_extract_stable_id():
 
 
 def test_extract_max_items_limit():
-    items = [{"type": "fact", "content": f"内容{i}", "confidence": 0.5} for i in range(10)]
-    response = "[" + ",".join(
-        f'{{"type":"fact","content":"内容{i}","confidence":0.5}}' for i in range(10)
-    ) + "]"
-    ext = Extractor(MockLLMClient(response), max_items_per_run=3)
-    memories = ext.extract([_msg("user", "test")])
+    response = '[{"type": "fact", "content": "内容", "confidence": 0.5}]'
+    ext = Extractor(MockLLMClient(response), max_items_per_run=3, batch_size=1)
+    msgs = [_msg("user", f"msg {i}", mid=f"m{i}") for i in range(10)]
+    memories = ext.extract(msgs)
     assert len(memories) == 3
+
+
+def test_extract_one_memory_per_batch_keeps_most_important():
+    """同一批模型返回多条时，只保留 importance 最高的一条。"""
+    response = '''[
+      {"type": "fact", "content": "普通事实", "confidence": 0.9},
+      {"type": "important_decision", "content": "重要决策", "confidence": 0.8}
+    ]'''
+    ext = Extractor(MockLLMClient(response), batch_size=2)
+    msgs = [_msg("user", "a", mid="m1"), _msg("assistant", "b", mid="m2")]
+    memories = ext.extract(msgs)
+    assert len(memories) == 1
+    assert memories[0].type == "important_decision"
+    assert memories[0].content == "重要决策"
+    assert memories[0].source_refs == ["s1:m1", "s1:m2"]
+
+
+def test_extract_one_memory_per_batch_across_batches():
+    """多次请求各产出一条，请求数对应最多记忆条数。"""
+    response = '[{"type": "fact", "content": "x", "confidence": 0.5}]'
+    ext = Extractor(MockLLMClient(response), batch_size=2)
+    msgs = [_msg("user", f"msg {i}", mid=f"m{i}") for i in range(6)]
+    memories = ext.extract(msgs)
+    assert len(memories) == 3
+    assert memories[0].source_refs == ["s1:m0", "s1:m1"]
+    assert memories[1].source_refs == ["s1:m2", "s1:m3"]
+    assert memories[2].source_refs == ["s1:m4", "s1:m5"]
 
 
 def test_extract_correction_signal_boost():

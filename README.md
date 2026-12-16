@@ -21,8 +21,8 @@ Chat Log Adapter
   -> Scorer (type → importance 映射 + 纠错信号加权)
   -> Deduper / Conflict Detector
   -> Memory Writer (写 index.json，再 render memory.md)
-  -> Memory Store (index.json 为真相源 + memory.md 派生视图 + git)
-  -> Retriever / Injector (importance + type 过滤 top-k)
+  -> Memory Store (index.json 为真相源 + memory.md / embeddings.npz / bm25.json 派生)
+  -> Retriever / Injector (hybrid: 向量 + BM25 + 重排；可回退 importance top-k)
   -> Evaluator
 ```
 
@@ -36,7 +36,7 @@ Chat Log Adapter
 6. **冲突处理**：同 type + 相似度 > 0.85 且语义方向相反 → 新条目 `pending_confirmation`，旧条目 `superseded`，人工确认，不静默覆盖。
 7. **过期/降权**：todo 完成后过期；低置信度长期未引用降权。
 8. **写入**：`index.json` 是唯一真相源，writer 只写 index.json，再调 `render_markdown()` 重建 memory.md。git commit 一次性提交两者。
-9. **注入**：importance + type 过滤取 top-k，不全量注入。
+9. **注入**：有 query 时 hybrid（向量 + BM25 + importance/近因重排）取 top-k；否则回退 importance + type 过滤。不全量注入。
 10. **评测**：测试对话集比较"有记忆 vs 无记忆"回答质量。
 
 ## MVP 里程碑
@@ -52,16 +52,18 @@ Chat Log Adapter
 
 pipeline 默认会跑到底。以下四项让它在用户喊停、超预算或需要事后复盘时能停下来、查得到：
 
-1. **中断按钮**：UI 提供「停止」。点击后写中断信号文件再 kill 进程，pipeline 在批次边界检查信号，已写入的批次保留，未处理的不推进 cursor。kill 没生效时信号文件兜底。
+1. **中断按钮**：UI 提供「停止」。点击后写中断信号文件再 kill 进程，pipeline 在批次边界检查信号，已完成的批次写入并推进 cursor，后续未处理批次不推进 cursor。kill 没生效时信号文件兜底。
 2. **审计日志**：每次 run 记录时间、session 数、消息数、批次数、LLM 调用次数、token 数、费用、耗时、是否成功和中断原因，追加到 `store/audit.jsonl`。UI 提供按时间/状态过滤的查询入口。
 3. **费用统计**：从 LLM 响应的 usage 字段累计 input/output token，按配置的单价算费用，单次 run 和累计都展示。单价在 config 的 `budget` 段配置（per 1M token）。
-4. **熔断机制**：配置费用上限 `budget_limit` 和请求次数上限 `max_requests_per_run`，run 过程中每批累计，阈值触发即中断当前 run，不推进 cursor，下次可续跑。
+4. **熔断机制**：配置费用上限 `budget_limit` 和请求次数上限 `max_requests_per_run`，run 过程中每批累计，已完成的批次写入并推进 cursor，触发阈值后停止后续批次，下次从断点续跑。
 
 ## 快速开始
 
 ```bash
 # 1. 装依赖
-pip install pyyaml zstandard
+pip install pyyaml zstandard numpy
+# 可选：本地 Embedding（记忆召回 Tab / services/bge_server.py）
+pip install fastapi uvicorn sentence-transformers
 
 # 2. 配置
 cp config.example.yaml config.yaml
@@ -77,6 +79,18 @@ python __main__.py --config config.yaml run --once
 cat store/memory.md
 python __main__.py --config config.yaml list
 ```
+
+## 记忆召回（Embedding）
+
+DSH 插件面板有 **「记忆召回」** Tab：
+
+| 部署方式 | 说明 |
+|---|---|
+| 关闭 | 仅 importance top-k，无需 Embedding |
+| 本地内置 BGE | 插件托管 `services/bge_server.py`，一键启停，默认 `bge-small-zh`（Mac Air 友好） |
+| 远程 OpenAI 兼容 | 填 base_url / model / api_key，对接自建 TEI 等 |
+
+本地模式首次启动会下载模型；国内可填 HF 镜像（如 `https://hf-mirror.com`）。跑 pipeline 时若为本地模式且服务未起，Host 会尝试自动拉起。
 
 ## 支持的 LLM 后端
 
@@ -100,9 +114,10 @@ API key 从环境变量读（`api_key_env` 配置项指定变量名），不硬�
 插件运行时调用系统 `python3` 跑 pipeline，需要本机预先装好：
 
 - **Python ≥ 3.11**（`python3 --version` 确认）
-- **pyyaml** 和 **zstandard**：`pip3 install pyyaml zstandard`
+- **pyyaml**、**zstandard**、**numpy**：`pip3 install pyyaml zstandard numpy`
+- **（可选）本地 Embedding**：`pip3 install fastapi uvicorn sentence-transformers`
 
-插件不会自动建虚拟环境或装依赖——这两样要用户自己装。没装会报 `ModuleNotFoundError`。
+插件不会自动建虚拟环境或装依赖——这两样要用户自己装。没装会报 `ModuleNotFoundError`。本地召回在「记忆召回」Tab 启停服务。
 
 ### 配置文件
 

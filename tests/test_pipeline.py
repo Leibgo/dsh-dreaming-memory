@@ -68,20 +68,20 @@ def test_pipeline_extracts_and_writes(tmp_path):
 
     assert result.sessions_read == 1
     assert result.messages_read == 1
-    assert result.items_extracted == 2
-    assert result.accepted == 2
+    # 同一批只保留 importance 最高的一条
+    assert result.items_extracted == 1
+    assert result.accepted == 1
     assert result.rejected_redaction == 0
 
     # index.json 写入
     with (tmp_path / "index.json").open() as f:
         arr = json.load(f)
-    assert len(arr) == 2
+    assert len(arr) == 1
 
     # memory.md 渲染
     assert (tmp_path / "memory.md").exists()
     md = (tmp_path / "memory.md").read_text()
     assert "tabs" in md
-    assert "Python 3.11" in md
 
 
 def test_pipeline_rejects_secret_in_output(tmp_path):

@@ -63,7 +63,34 @@ scheduler:
   incremental_only: true
   poll_interval_seconds: 30
 
+# Embedding / 记忆召回。mode: off | local | remote
+# - off: 关闭语义召回，回退 importance top-k
+# - local: 插件「记忆召回」Tab 一键托管 services/bge_server.py
+# - remote: 自备 OpenAI 兼容 Embedding 服务
+embedding:
+  enabled: false
+  mode: off
+  base_url: http://127.0.0.1:8765/v1
+  model: BAAI/bge-small-zh-v1.5
+  api_key: ""
+  api_key_env: EMBEDDING_API_KEY
+  timeout: 30
+  batch_size: 32
+  query_instruction: true          # BGE-zh query 加检索指令前缀
+  local_port: 8765
+  hf_endpoint: ""                  # 可选，如 https://hf-mirror.com
+
 injection:
   top_k: 8
   types: [user_preference, project_convention, important_decision, long_term_goal]
   min_importance: 0.5
+  mode: hybrid          # hybrid | importance
+  vector_top_n: 20
+  bm25_top_n: 20
+  weights:
+    semantic: 0.45
+    bm25: 0.25
+    importance: 0.20
+    recency: 0.10
+  half_life_days: 30
+  show_scores: true

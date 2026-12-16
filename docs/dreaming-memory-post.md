@@ -142,15 +142,13 @@ API key 存在插件 Config 里（权限 0600），不走环境变量。`config.
 
 ### 检索升级
 
-当前 Retriever 只做 importance + type 过滤取 top-k，没有语义检索。这是刻意的 MVP 选择：不引入 embedding 依赖，保证完全离线可跑。
+Retriever 已支持 **hybrid 召回**：本地 OpenAI 兼容 BGE Embedding（HTTP）+ BM25，再按语义/BM25/importance/近因加权重排后注入。`index.json` 仍是真相源；`embeddings.npz` 与 `bm25.json` 为派生索引，pipeline 写完后增量同步，可用 `rebuild-index` 全量重建。
 
-后续可以加：
+- 无 query、`mode: importance`、或召回通道都不可用时，回退到原来的 importance + type top-k。
+- 不引入 LangChain / Chroma；Embedding 走与 LLM 同款的 OpenAI 兼容客户端。
+- CLI：`inject --query "..."` 做 hybrid 试召回。
 
-- **BM25 关键词检索**：基于词项统计，不需要嵌入模型，擅长精确命中实体、编号、术语，作为可解释的检索起点。
-- **向量召回**：嵌入模型把 content 转稠密向量，余弦相似度找近邻。需要额外依赖，但能命中语义相关但用词不同的记忆。
-- **混合检索 + 重排**：先按查询类型路由，再混合 BM25 和向量召回，最后重排。Generative Agents 的经典评分是"重要性 × 时间近因 × 相关性"。
-
-加检索通道时不能忘了上一篇文章里 Anthropic《Introducing Contextual Retrieval》的提醒：chunk 容易丢失原文档的定位信息，检索结果要带上来源上下文，而不是只扔一句孤立的 content 进 prompt。
+加检索通道时仍要注意 Anthropic Contextual Retrieval 的提醒：结果要带上 type / importance 等定位信息，而不是只扔一句孤立的 content 进 prompt。
 
 ### 巩固质量
 
